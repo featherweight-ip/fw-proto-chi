@@ -1,0 +1,311 @@
+# yaml-language-server: $schema=https://dv-flow.github.io/flow.dv.schema.json
+#
+# SVUnit suites x views (design §7). A suite is written against API handles
+# only; a VIEW is the harness that supplies them (tests/env/<view>/). Each
+# (suite, view) cell is one image and one run, built only when selected:
+#
+#   dfm run tests                          # every suite, every view
+#   dfm run tests --tests l1_basic         # one suite, every view
+#   dfm run tests --views tlm              # every suite, one view
+fragment:
+  name: suites
+
+  tasks:
+  - name: svunit
+    uses: hdltest.svunit.Lib
+
+  # The spec's flow rules transcribed independently of tables/ (the
+  # checker-teeth matrices and tests/formal_tl judge against it).
+  - name: spec-oracle
+    uses: std.FileSet
+    needs: [types]
+    with:
+      type: systemVerilogSource
+      base: oracle
+      include: [chi_spec_oracle_pkg.sv]
+
+  # The envs every suite shares (chi_test_pkg: L1 and L2 envs, generators).
+  - name: test-env
+    uses: std.FileSet
+    needs: [class, spec-oracle]
+    with:
+      type: systemVerilogSource
+      base: env
+      include: [chi_test_pkg.sv]
+
+  # One harness per (level, view); each defines module chi_l<N>_harness.
+  - name: l1-harness-tlm
+    uses: std.FileSet
+    needs: [test-env]
+    with:
+      type: systemVerilogSource
+      base: env/tlm
+      include: [chi_l1_harness.sv]
+      incdirs: [.]
+
+  - name: l1-harness-xtor
+    uses: std.FileSet
+    needs: [test-env, xtor-class, checker]
+    with:
+      type: systemVerilogSource
+      base: env/xtor
+      include: [chi_l1_harness.sv]
+      incdirs: [.]
+
+  - name: l2-harness-tlm
+    uses: std.FileSet
+    needs: [test-env]
+    with:
+      type: systemVerilogSource
+      base: env/tlm
+      include: [chi_l2_harness.sv]
+      incdirs: [.]
+
+  - name: l2-harness-xtor
+    uses: std.FileSet
+    needs: [test-env, xtor-class, checker]
+    with:
+      type: systemVerilogSource
+      base: env/xtor
+      include: [chi_l2_harness.sv]
+      incdirs: [.]
+
+  # ---- suite: l1_basic
+  - name: l1-basic-tests
+    uses: std.FileSet
+    with:
+      type: svunitTest
+      base: unit
+      include: [l1_basic_unit_test.sv]
+
+  - name: l1-basic-runner
+    uses: hdltest.svunit.TestRunner
+    needs: [l1-basic-tests]
+    with:
+      harness: [chi_l1_harness]
+
+  # What one view compiles besides SVUnit: its harness (and through it the
+  # env and the kit), then the suite. Order matters: packages before tests.
+  - name: l1-basic-bench-tlm
+    passthrough: all
+    needs: [l1-harness-tlm, l1-basic-runner]
+
+  - name: l1-basic-bench-xtor
+    passthrough: all
+    needs: [l1-harness-xtor, l1-basic-runner]
+
+  - name: l1-basic-img
+    strategy:
+      select:
+        axes:
+          view: [tlm, xtor]
+      body:
+      - uses: hdlsim.SimImage
+        needs: [svunit, "l1-basic-bench-${{ this.view }}", flags-img]
+        with:
+          sim: "${{ sim }}"
+          top: [testrunner]
+
+  - name: l1-basic-run
+    strategy:
+      select:
+        axes:
+          view: [tlm, xtor]
+      body:
+      - uses: hdlsim.SimRun
+        needs: ["l1-basic-img.${{ this.view }}", "flags-run-${{ build }}"]
+        with:
+          sim: "${{ sim }}"
+          mode: test
+
+  - name: l1-basic
+    strategy:
+      matrix:
+        view: [tlm, xtor]
+      body:
+      - name: "${{ this.view }}"
+        uses: hdltest.svunit.Check
+        needs: ["l1-basic-run.${{ this.view }}"]
+        with:
+          name: "l1_basic-${{ this.view }}"
+        tags:
+        - std.Test: {name: l1_basic, view: "${{ this.view }}"}
+
+  # ---- suite: l0_link
+  - name: l0-link-tests
+    uses: std.FileSet
+    with:
+      type: svunitTest
+      base: unit
+      include: [l0_link_unit_test.sv]
+
+  - name: l0-link-runner
+    uses: hdltest.svunit.TestRunner
+    needs: [l0-link-tests]
+    with:
+      harness: [chi_l1_harness]
+
+  # What one view compiles besides SVUnit: its harness (and through it the
+  # env and the kit), then the suite. Order matters: packages before tests.
+  - name: l0-link-bench-tlm
+    passthrough: all
+    needs: [l1-harness-tlm, l0-link-runner]
+
+  - name: l0-link-bench-xtor
+    passthrough: all
+    needs: [l1-harness-xtor, l0-link-runner]
+
+  - name: l0-link-img
+    strategy:
+      select:
+        axes:
+          view: [tlm, xtor]
+      body:
+      - uses: hdlsim.SimImage
+        needs: [svunit, "l0-link-bench-${{ this.view }}", flags-img]
+        with:
+          sim: "${{ sim }}"
+          top: [testrunner]
+
+  - name: l0-link-run
+    strategy:
+      select:
+        axes:
+          view: [tlm, xtor]
+      body:
+      - uses: hdlsim.SimRun
+        needs: ["l0-link-img.${{ this.view }}", "flags-run-${{ build }}"]
+        with:
+          sim: "${{ sim }}"
+          mode: test
+
+  - name: l0-link
+    strategy:
+      matrix:
+        view: [tlm, xtor]
+      body:
+      - name: "${{ this.view }}"
+        uses: hdltest.svunit.Check
+        needs: ["l0-link-run.${{ this.view }}"]
+        with:
+          name: "l0_link-${{ this.view }}"
+        tags:
+        - std.Test: {name: l0_link, view: "${{ this.view }}"}
+  # ---- suite: l2_rn_sn
+  - name: l2-rn-sn-tests
+    uses: std.FileSet
+    with:
+      type: svunitTest
+      base: unit
+      include: [l2_rn_sn_unit_test.sv]
+
+  - name: l2-rn-sn-runner
+    uses: hdltest.svunit.TestRunner
+    needs: [l2-rn-sn-tests]
+    with:
+      harness: [chi_l2_harness]
+
+  # What one view compiles besides SVUnit: its harness (and through it the
+  # env and the kit), then the suite. Order matters: packages before tests.
+  - name: l2-rn-sn-bench-tlm
+    passthrough: all
+    needs: [l2-harness-tlm, l2-rn-sn-runner]
+
+  - name: l2-rn-sn-bench-xtor
+    passthrough: all
+    needs: [l2-harness-xtor, l2-rn-sn-runner]
+
+  - name: l2-rn-sn-img
+    strategy:
+      select:
+        axes:
+          view: [tlm, xtor]
+      body:
+      - uses: hdlsim.SimImage
+        needs: [svunit, "l2-rn-sn-bench-${{ this.view }}", flags-img]
+        with:
+          sim: "${{ sim }}"
+          top: [testrunner]
+
+  - name: l2-rn-sn-run
+    strategy:
+      select:
+        axes:
+          view: [tlm, xtor]
+      body:
+      - uses: hdlsim.SimRun
+        needs: ["l2-rn-sn-img.${{ this.view }}", "flags-run-${{ build }}"]
+        with:
+          sim: "${{ sim }}"
+          mode: test
+
+  - name: l2-rn-sn
+    strategy:
+      matrix:
+        view: [tlm, xtor]
+      body:
+      - name: "${{ this.view }}"
+        uses: hdltest.svunit.Check
+        needs: ["l2-rn-sn-run.${{ this.view }}"]
+        with:
+          name: "l2_rn_sn-${{ this.view }}"
+        tags:
+        - std.Test: {name: l2_rn_sn, view: "${{ this.view }}"}
+
+  # ---- suite: l2_checker_teeth (the checker runs standalone: one view is enough)
+  - name: l2-checker-teeth-tests
+    uses: std.FileSet
+    with:
+      type: svunitTest
+      base: unit
+      include: [l2_checker_teeth_unit_test.sv]
+
+  - name: l2-checker-teeth-runner
+    uses: hdltest.svunit.TestRunner
+    needs: [l2-checker-teeth-tests]
+    with:
+      harness: [chi_l2_harness]
+
+  # What one view compiles besides SVUnit: its harness (and through it the
+  # env and the kit), then the suite. Order matters: packages before tests.
+  - name: l2-checker-teeth-bench-tlm
+    passthrough: all
+    needs: [l2-harness-tlm, l2-checker-teeth-runner]
+
+  - name: l2-checker-teeth-img
+    strategy:
+      select:
+        axes:
+          view: [tlm]
+      body:
+      - uses: hdlsim.SimImage
+        needs: [svunit, "l2-checker-teeth-bench-${{ this.view }}", flags-img]
+        with:
+          sim: "${{ sim }}"
+          top: [testrunner]
+
+  - name: l2-checker-teeth-run
+    strategy:
+      select:
+        axes:
+          view: [tlm]
+      body:
+      - uses: hdlsim.SimRun
+        needs: ["l2-checker-teeth-img.${{ this.view }}", "flags-run-${{ build }}"]
+        with:
+          sim: "${{ sim }}"
+          mode: test
+
+  - name: l2-checker-teeth
+    strategy:
+      matrix:
+        view: [tlm]
+      body:
+      - name: "${{ this.view }}"
+        uses: hdltest.svunit.Check
+        needs: ["l2-checker-teeth-run.${{ this.view }}"]
+        with:
+          name: "l2_checker_teeth-${{ this.view }}"
+        tags:
+        - std.Test: {name: l2_checker_teeth, view: "${{ this.view }}"}
+

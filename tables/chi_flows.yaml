@@ -1,0 +1,108 @@
+# CHI transaction-flow rules as data (design §9 F3), for the subset this kit
+# implements: ReadNoSnp/ReadOnce and WriteNoSnp*/WriteUnique* between an
+# RN-I, a Home (HN-I) and an SN-I.
+#
+# This file holds identifiers and permitted/forbidden combinations only. Each
+# section cites the part of IHI0050 Issue H it encodes; read the spec for the
+# meaning. Identifiers are chi_types_pkg enum names without their prefix:
+# CHI_REQ_<x>, CHI_RSP_<x>, CHI_DAT_<x>, CHI_ORDER_<x>, CHI_RESPERR_<x>.
+#
+# tables/gen_flow_tables.py turns this into src/gen/chi_flow_tables_pkg.sv.
+# Regenerate after an edit; CI fails if the two disagree.
+
+# ---- transaction classes ----------------------------------------------------
+# The messages a transaction of each class may carry, in either direction and
+# from any node (B2.3.1.2 Figure B2.2, B2.3.2.1 Figure B2.3, B2.10).
+classes:
+  read:
+    requests: [READ_NO_SNP, READ_ONCE]
+    rsp: [READ_RECEIPT, RESP_SEP_DATA, RETRY_ACK, COMP_ACK]
+    dat: [COMP_DATA, DATA_SEP_RESP]
+  write:
+    requests: [WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL, WRITE_UNIQUE_FULL, WRITE_UNIQUE_PTL]
+    rsp: [DBID_RESP, DBID_RESP_ORD, COMP_DBID_RESP, COMP, RETRY_ACK, COMP_ACK]
+    dat: [NON_COPY_BACK_WRITE_DATA, WRITE_DATA_CANCEL]
+
+# ---- Order field ------------------------------------------------------------
+# B2.7.5 Table B2.9 (HN-I to SN-I pair), B2.7.5.1 (which requests may set a
+# non-zero Order).
+order:
+  rn_to_hn: [NONE, REQ, ENDPOINT]
+  hn_to_sn: [NONE, REQ_ACCEPTED, REQ, ENDPOINT]
+  nonzero_only_for: [READ_NO_SNP, READ_ONCE, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL,
+                     WRITE_UNIQUE_FULL, WRITE_UNIQUE_PTL]
+
+# ---- flow-shape choices and the request fields that forbid them -------------
+# Each choice is forbidden when ANY of its `forbid` terms matches; a term
+# matches when every field it names has one of the listed values.
+#   dmt  read data straight from the Subordinate (B2.3.1.2 alt 3, Table B2.6)
+#   sep  RespSepData + DataSepResp (B2.3.1.2 alt 2 and 4)
+#   dwt  write data straight to the Subordinate (B2.3.2.1 alt 1; that
+#        alternative has no CompAck)
+choices:
+  dmt:
+    forbid:
+      - {order: [REQ, ENDPOINT], exp_comp_ack: [0]}
+  sep:
+    forbid:
+      - {order: [REQ, ENDPOINT], exp_comp_ack: [0]}
+  dwt:
+    forbid:
+      - {exp_comp_ack: [1]}
+
+# ---- flow shapes ------------------------------------------------------------
+# What the requester observes, keyed by the choices above (plus `comb`:
+# CompDBIDResp rather than DBIDResp + Comp). The flow checker classifies every
+# completed transaction into one shape; the coverage goal is every shape with
+# produced: true (the ones chi_test_home can choose).
+shapes:
+  - {name: RD_HOME_COMPDATA, class: read,  when: {dmt: 0, sep: 0}, ref: "B2.3.1.2 alt 1"}
+  - {name: RD_HOME_SEP,      class: read,  when: {dmt: 0, sep: 1}, ref: "B2.3.1.2 alt 2"}
+  - {name: RD_DMT_COMPDATA,  class: read,  when: {dmt: 1, sep: 0}, ref: "B2.3.1.2 alt 3"}
+  - {name: RD_DMT_SEP,       class: read,  when: {dmt: 1, sep: 1}, ref: "B2.3.1.2 alt 4", produced: false}
+  - {name: WR_DBID_COMP,     class: write, when: {dwt: 0, comb: 0}, ref: "B2.3.2.1 alt 2a1/3a1"}
+  - {name: WR_COMPDBID,      class: write, when: {dwt: 0, comb: 1}, ref: "B2.3.2.1 alt 2a2/3a2"}
+  - {name: WR_DWT,           class: write, when: {dwt: 1, comb: 0}, ref: "B2.3.2.1 alt 1"}
+
+# ---- RespErr ----------------------------------------------------------------
+# Permitted RespErr values per (request, message): B9.1.4.1 Tables B9.2 and
+# B9.3, B9.1.4.3 Tables B9.7 and B9.8. A message not listed for a request
+# must carry OK. The cross-packet rules of B9.1.2 and B9.1.4.1 (NDERR in all
+# data packets or none; RespSepData NDERR implies DataSepResp NDERR; no OK
+# with EXOK; no EXOK with NDERR) are fixed in the checker.
+resperr:
+  READ_NO_SNP:
+    COMP_DATA:      [OK, EXOK, DERR, NDERR]
+    DATA_SEP_RESP:  [OK, DERR, NDERR]
+    RESP_SEP_DATA:  [OK, NDERR]
+  READ_ONCE:
+    COMP_DATA:      [OK, DERR, NDERR]
+    DATA_SEP_RESP:  [OK, DERR, NDERR]
+    RESP_SEP_DATA:  [OK, NDERR]
+  WRITE_NO_SNP_FULL: &wns
+    COMP:           [OK, EXOK, DERR, NDERR]
+    COMP_DBID_RESP: [OK, EXOK, DERR, NDERR]
+    NON_COPY_BACK_WRITE_DATA: [OK, DERR]
+    WRITE_DATA_CANCEL:        [OK, DERR]
+  WRITE_NO_SNP_PTL: *wns
+  WRITE_UNIQUE_FULL: &wu
+    COMP:           [OK, DERR, NDERR]
+    COMP_DBID_RESP: [OK, DERR, NDERR]
+    NON_COPY_BACK_WRITE_DATA: [OK, DERR]
+    WRITE_DATA_CANCEL:        [OK, DERR]
+  WRITE_UNIQUE_PTL: *wu
+
+# ---- write data ---------------------------------------------------------------
+# B2.9.3.1: every BE in the window is 1 for these (except in WriteDataCancel).
+# B13.10 (DAT opcode WriteDataCancel): who may cancel, for which requests, and
+# never to Device memory; a cancel has every BE 0.
+write_data:
+  full_be: [WRITE_NO_SNP_FULL, WRITE_UNIQUE_FULL]
+  cancel:
+    from_requester: [WRITE_NO_SNP_PTL, WRITE_UNIQUE_PTL]
+    from_home:      [WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]
+
+# ---- Home to Subordinate ------------------------------------------------------
+# A Subordinate processes Non-snoopable requests (B1.6, SN-F and SN-I; C3.2),
+# so these are the requests of the subset a Home may send to it.
+to_subordinate: [READ_NO_SNP, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]

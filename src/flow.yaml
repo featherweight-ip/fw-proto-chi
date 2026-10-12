@@ -1,0 +1,96 @@
+# yaml-language-server: $schema=https://dv-flow.github.io/flow.dv.schema.json
+fragment:
+  # Unnamed: tasks live directly under the package (fw.proto.chi.types, ...).
+  tasks:
+  # CHI encodings and class-level flit structs. Synthesizable, fw-hdl-free.
+  - export: types
+    uses: std.FileSet
+    with:
+      type: systemVerilogSource
+      base: types
+      include: [chi_types_pkg.sv]
+      incdirs: [.]
+
+  # The flow tables (design §9 F3): generated from tables/chi_flows.yaml by
+  # tables/gen_flow_tables.py, checked in. Synthesizable, fw-hdl-free.
+  - export: flow-tables
+    uses: std.FileSet
+    needs: [types]
+    with:
+      type: systemVerilogSource
+      base: gen
+      include: [chi_flow_tables_pkg.sv]
+
+  # The per-transaction flow automaton (design §9 F4): pure functions over
+  # the tables, used by chi_flow_check and proven in tests/formal_tl.
+  # Synthesizable, fw-hdl-free.
+  - export: flow-fsm
+    uses: std.FileSet
+    needs: [flow-tables]
+    with:
+      type: systemVerilogSource
+      base: flow
+      include: [chi_flow_fsm_pkg.sv]
+
+  # The class layer: L1 APIs, link types, IMP macros, link config, scripted
+  # endpoints, wire packing. Built on fw-hdl and the staged sockets.
+  - export: class
+    uses: std.FileSet
+    needs: [types, flow-tables, flow-fsm, fw-hdl.hdl.sv-src]
+    with:
+      type: systemVerilogSource
+      base: class
+      include: [fw_proto_chi_pkg.sv]
+      incdirs: [.]
+
+  # Link-layer cores: per-channel transmitter and receiver, link control.
+  # Synthesizable, no packages; what the formal proof covers.
+  - export: cores
+    uses: std.FileSet
+    with:
+      type: systemVerilogSource
+      base: cores
+      include:
+      - chi_link_tx_core.sv
+      - chi_link_rx_core.sv
+      - chi_link_ctrl_core.sv
+      incdirs: [.]
+
+  # Passive pin checkers (link channel; component handshake outputs).
+  - export: checker
+    uses: std.FileSet
+    with:
+      type: systemVerilogSource
+      base: cores
+      include:
+      - chi_link_checker.sv
+      - chi_link_ctrl_checker.sv
+
+  # Signal-level transactors: the class-facing interface, the shared node and
+  # the four role wrappers. fw-hdl-free.
+  - export: xtor-sv
+    uses: std.FileSet
+    needs: [types, cores]
+    with:
+      type: systemVerilogSource
+      base: xtor
+      include:
+      - chi_link_xtor_if.sv
+      - chi_link_node.sv
+      - chi_rn_xtor.sv
+      - chi_icn_rn_xtor.sv
+      - chi_sn_xtor.sv
+      - chi_icn_sn_xtor.sv
+      - chi_link_mon_xtor_if.sv
+      - chi_link_mon_xtor.sv
+      incdirs: [.]
+
+  # The bridges between the class layer and the transactors.
+  - export: xtor-class
+    uses: std.FileSet
+    needs: [class, xtor-sv]
+    with:
+      type: systemVerilogSource
+      base: class
+      include: [fw_proto_chi_xtor_pkg.sv]
+      incdirs: [.]

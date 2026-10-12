@@ -1,0 +1,288 @@
+// L2: one CHI transaction per call (design §5.2), and the helpers every L2
+// component shares -- opcode classes, data packetization (B2.9.4), and a
+// memory model that answers transactions.
+
+// A transaction as its requester sees it. Data and BE are LINE-positioned:
+// byte k of the 64-byte line containing addr is data[8k +: 8].
+typedef struct {
+    chi_req_opcode_e opcode;
+    chi_addr_t       addr;
+    chi_size_t       size;            // bytes = 1 << size (MultiReq not used)
+    logic [2:0]      pas;
+    logic [3:0]      mem_attr;
+    bit              snp_attr;
+    chi_order_e      order;
+    bit              exp_comp_ack;
+    logic [3:0]      qos;
+    logic [511:0]    data;            // writes
+    logic [63:0]     be;              // writes: window bytes to update
+    logic [7:0]      poison;          // writes: per 8-byte chunk of the line (B9.2.1)
+    bit              cancel;          // writes: send WriteDataCancel instead of data
+} chi_xact_req_t;
+
+typedef struct {
+    logic [511:0]    data;            // reads: the line, valid within the window
+    logic [7:0]      poison;          // reads: per 8-byte chunk of the line
+    logic [2:0]      resp;            // final Resp of the completion
+    chi_resperr_e    resp_err;        // worst RespErr seen (B9)
+    int unsigned     n_retries;       // how many RetryAcks it took
+} chi_xact_rsp_t;
+
+// Empty values ('{default: '0} is not legal for the enum members).
+function automatic chi_xact_req_t chi_xact_req_init();
+    chi_xact_req_t r;
+    r.opcode = CHI_REQ_READ_NO_SNP;  r.addr = '0;  r.size = '0;  r.pas = '0;
+    r.mem_attr = '0;  r.snp_attr = 0;  r.order = CHI_ORDER_NONE;
+    r.exp_comp_ack = 0;  r.qos = '0;  r.data = '0;  r.be = '0;
+    r.poison = '0;  r.cancel = 0;
+    return r;
+endfunction
+
+function automatic chi_xact_rsp_t chi_xact_rsp_init();
+    chi_xact_rsp_t r;
+    r.data = '0;  r.poison = '0;  r.resp = '0;  r.resp_err = CHI_RESPERR_OK;  r.n_retries = 0;
+    return r;
+endfunction
+
+// Shared by both roles (design decision 3): a requester-side adapter
+// PROVIDES it to callers; a memory or target model PROVIDES it to a
+// completer-side adapter. Outputs first.
+interface class chi_xact_if;
+    pure virtual task xact(output chi_xact_rsp_t rsp, input chi_xact_req_t req);
+endclass
+
+// ---- opcode classes (the subset P2 implements) ------------------------------
+function automatic bit chi_is_read(chi_req_opcode_e op);
+    return op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_READ_ONCE};
+endfunction
+
+function automatic bit chi_is_write(chi_req_opcode_e op);
+    return op inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL,
+                      CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL};
+endfunction
+
+function automatic bit chi_is_full_write(chi_req_opcode_e op);
+    return op inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_UNIQUE_FULL};
+endfunction
+
+// ---- data packetization (B2.9.4) --------------------------------------------
+// The DataIDs a transaction of (addr, size) uses on a data_w-bit link, in
+// ascending order. Up to 16 bytes is one packet; otherwise one packet per
+// data_w/8 bytes of the Size-aligned window. DataID is in 16-byte units.
+function automatic void chi_data_ids(ref logic [1:0] ids[$], input chi_addr_t addr,
+                                     input chi_size_t size, input int unsigned data_w);
+    int unsigned bytes = 1 << size;
+    int unsigned beat  = data_w / 8;
+    int unsigned base  = addr[5:0] & ~(bytes - 1);          // window start in the line
+    ids.delete();
+    if (bytes <= beat) begin
+        ids.push_back(2'((base & ~(beat - 1)) / 16));
+    end else begin
+        for (int unsigned o = base; o < base + bytes; o += beat)
+            ids.push_back(2'(o / 16));
+    end
+endfunction
+
+// The bytes of the line a packet with this DataID carries (B2.9.4 Table B2.16).
+function automatic int unsigned chi_beat_offset(logic [1:0] data_id);
+    return 16 * data_id;
+endfunction
+
+// Window mask: 1 for each line byte inside the Size-aligned window of addr.
+function automatic logic [63:0] chi_window_be(chi_addr_t addr, chi_size_t size);
+    int unsigned bytes = 1 << size;
+    int unsigned base  = addr[5:0] & ~(bytes - 1);
+    logic [63:0] m = '0;
+    for (int unsigned i = 0; i < bytes; i++) m[base + i] = 1'b1;
+    return m;
+endfunction
+
+// Put/take one packet's worth of a line. A packet carries its bytes at their
+// natural positions (B2.9.4).
+function automatic void chi_beat_from_line(ref chi_dat_flit_t f, input logic [511:0] line,
+                                           input logic [63:0] be, input int unsigned data_w);
+    int unsigned off = chi_beat_offset(f.data_id);
+    f.data = '0;
+    f.be   = '0;
+    for (int unsigned i = 0; i < data_w / 8; i++) begin
+        f.data[8*i +: 8] = line[8*(off + i) +: 8];
+        f.be[i]          = be[off + i];
+    end
+endfunction
+
+function automatic void chi_line_from_beat(ref logic [511:0] line, ref logic [63:0] be,
+                                           input chi_dat_flit_t f, input int unsigned data_w,
+                                           input bit use_be);
+    int unsigned off = chi_beat_offset(f.data_id);
+    for (int unsigned i = 0; i < data_w / 8; i++) begin
+        if (!use_be || f.be[i]) begin
+            line[8*(off + i) +: 8] = f.data[8*i +: 8];
+            be[off + i]            = 1'b1;
+        end
+    end
+endfunction
+
+// Poison travels per 8-byte chunk (B9.2.1): a packet's Poison bit i covers
+// line bytes off+8i .. off+8i+7.
+function automatic void chi_poison_to_beat(ref chi_dat_flit_t f, input logic [7:0] poison,
+                                           input int unsigned data_w);
+    int unsigned c0 = chi_beat_offset(f.data_id) / 8;
+    f.poison = '0;
+    for (int unsigned i = 0; i < data_w / 64; i++) f.poison[i] = poison[c0 + i];
+endfunction
+
+function automatic void chi_poison_from_beat(ref logic [7:0] poison, input chi_dat_flit_t f,
+                                             input int unsigned data_w);
+    int unsigned c0 = chi_beat_offset(f.data_id) / 8;
+    for (int unsigned i = 0; i < data_w / 64; i++) poison[c0 + i] = f.poison[i];
+endfunction
+
+// Worst of two RespErr values for aggregation: NDERR > DERR > EXOK/OK (B9).
+function automatic chi_resperr_e chi_resperr_worst(chi_resperr_e a, chi_resperr_e b);
+    if (a == CHI_RESPERR_NDERR || b == CHI_RESPERR_NDERR) return CHI_RESPERR_NDERR;
+    if (a == CHI_RESPERR_DERR  || b == CHI_RESPERR_DERR)  return CHI_RESPERR_DERR;
+    return (a == CHI_RESPERR_EXOK) ? a : b;
+endfunction
+
+// A transaction-ID pool: blocking allocate, free.
+class chi_id_pool;
+    local int unsigned m_free[$];
+    function new(int unsigned n, int unsigned first = 0);
+        for (int unsigned i = 0; i < n; i++) m_free.push_back(first + i);
+    endfunction
+    task alloc(output chi_txnid_t id);
+        wait (m_free.size() != 0);
+        id = chi_txnid_t'(m_free.pop_front());
+    endtask
+    function void free(chi_txnid_t id);
+        m_free.push_back(int'(id));
+    endfunction
+    function int unsigned n_free(); return m_free.size(); endfunction
+endclass
+
+// Per-line hazard ordering for a completer (a Home or an SN): requests to the
+// same cache line are served one at a time, in ARRIVAL order. A completer
+// that answers Comp (or CompDBIDResp) before a write has reached memory must
+// still make that write visible to every later request to the line; holding
+// the line until the write lands is the simplest way to guarantee it.
+//
+// ticket() is called when the request arrives (synchronously, in the inbound
+// imp), so tickets follow arrival order; the serving process then waits for
+// its turn and unlocks when later requests may overtake it.
+class chi_line_lock;
+    local int unsigned m_next[chi_addr_t];
+    local int unsigned m_serving[chi_addr_t];
+    local int unsigned m_n_release;
+
+    static function chi_addr_t line_of(chi_addr_t a);
+        return {a[CHI_ADDR_W_MAX-1:6], 6'b0};
+    endfunction
+
+    function int unsigned ticket(chi_addr_t a);
+        chi_addr_t la = line_of(a);
+        if (!m_next.exists(la)) begin
+            m_next[la]    = 0;
+            m_serving[la] = 0;
+        end
+        return m_next[la]++;
+    endfunction
+
+    task wait_turn(chi_addr_t a, int unsigned t);
+        chi_addr_t la = line_of(a);
+        while (m_serving[la] != t) begin
+            int unsigned n = m_n_release;
+            wait (m_n_release != n);
+        end
+    endtask
+
+    function void unlock(chi_addr_t a);
+        m_serving[line_of(a)]++;
+        m_n_release++;
+    endfunction
+endclass
+
+// Inbound messages for one tracked transaction, filled by inbound imps
+// (which never block) and drained by the process running the transaction.
+class chi_txn_inbox;
+    chi_rsp_flit_t rsps[$];
+    chi_dat_flit_t dats[$];
+    int unsigned   n_ev;     // bumps on every arrival; wait (n_ev != seen)
+    function void push_rsp(chi_rsp_flit_t f); rsps.push_back(f); n_ev++; endfunction
+    function void push_dat(chi_dat_flit_t f); dats.push_back(f); n_ev++; endfunction
+endclass
+
+// A memory that answers chi_xact_if: reads return the line, writes update
+// the bytes whose BE is set. Unwritten bytes read as a fixed function of
+// their address, so a read-before-write is still checkable.
+//
+// Faults, for error tests (B9): set_error(addr, e) makes every access to the
+// line answer RespErr e; an NDERR write (say, to a location that does not
+// exist) changes nothing. Poison is stored per 8-byte chunk with the data
+// and returned with it: a chunk is poisoned by a write that poisons it, and
+// cleaned only by a write of the whole chunk.
+class chi_mem_model extends fw_component implements chi_xact_if;
+    fw_export #(chi_xact_if) in;
+    logic [511:0] lines[chi_addr_t];
+    logic [7:0]   poison[chi_addr_t];
+    chi_resperr_e faults[chi_addr_t];
+    int unsigned  n_reads, n_writes;
+
+    function new(string name, fw_component parent);
+        super.new(name, parent);
+        in = new("in", this, this);
+    endfunction
+
+    static function chi_addr_t line_of(chi_addr_t a);
+        return {a[CHI_ADDR_W_MAX-1:6], 6'b0};
+    endfunction
+
+    static function logic [511:0] init_line(chi_addr_t line_addr);
+        logic [511:0] l;
+        for (int i = 0; i < 64; i++) l[8*i +: 8] = 8'(line_addr[13:6] * 7 + i);
+        return l;
+    endfunction
+
+    function logic [511:0] peek(chi_addr_t addr);
+        chi_addr_t la = line_of(addr);
+        return lines.exists(la) ? lines[la] : init_line(la);
+    endfunction
+
+    function logic [7:0] peek_poison(chi_addr_t addr);
+        chi_addr_t la = line_of(addr);
+        return poison.exists(la) ? poison[la] : '0;
+    endfunction
+
+    function void set_error(chi_addr_t addr, chi_resperr_e e);
+        if (e == CHI_RESPERR_OK) faults.delete(line_of(addr));
+        else                     faults[line_of(addr)] = e;
+    endfunction
+
+    function chi_resperr_e error_at(chi_addr_t addr);
+        chi_addr_t la = line_of(addr);
+        return faults.exists(la) ? faults[la] : CHI_RESPERR_OK;
+    endfunction
+
+    virtual task xact(output chi_xact_rsp_t rsp, input chi_xact_req_t req);
+        chi_addr_t    la = line_of(req.addr);
+        logic [511:0] l  = peek(la);
+        logic [7:0]   pz = peek_poison(la);
+        rsp = chi_xact_rsp_init();
+        rsp.resp_err = error_at(la);
+        if (chi_is_write(req.opcode)) begin
+            if (rsp.resp_err != CHI_RESPERR_NDERR) begin
+                for (int i = 0; i < 64; i++) if (req.be[i]) l[8*i +: 8] = req.data[8*i +: 8];
+                for (int c = 0; c < 8; c++) begin
+                    if (req.be[8*c +: 8] == '1)      pz[c] = req.poison[c];
+                    else if (req.be[8*c +: 8] != '0) pz[c] = pz[c] | req.poison[c];
+                end
+                lines[la]  = l;
+                poison[la] = pz;
+            end
+            n_writes++;
+        end else begin
+            rsp.data   = l;
+            rsp.poison = pz;
+            n_reads++;
+        end
+    endtask
+endclass

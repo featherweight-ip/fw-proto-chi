@@ -1,0 +1,103 @@
+# yaml-language-server: $schema=https://dv-flow.github.io/flow.dv.schema.json
+package:
+  name: fw.proto.chi
+
+  # The methodology-neutral DV archetype (dv-flow-libproject): the same verbs
+  # as every project built this way -- `dfm run tests`, `smoke`, `lint-rtl`,
+  # `tests-info`, `--sim`, `--build` -- with this file filling its slots.
+  uses: project.dv
+
+  # IVPM-generated map: resolves imports by name under packages/.
+  package-map: packages/dv-flow-package-map.yaml
+
+  imports:
+  - project.dv
+  - hdlsim
+  - hdltest.svunit
+  - hdllint
+  - formal.sby
+  - fw-hdl
+
+  fragments:
+  - src/flow.yaml
+  - tests/flow.yaml
+  - tests/formal/flow.yaml
+
+  tasks:
+  # Synthesizable sources: the types package, the generated flow tables, the
+  # link cores and the transactor wrappers.
+  - override: src-rtl
+    needs: [types, flow-tables, flow-fsm, cores, xtor-sv]
+
+  # The class (SPL) layer.
+  - override: src-spl
+    needs: [class]
+
+  - override: lint-rtl
+    needs: [lint]
+
+  # Verilator lint over everything synthesizable, elaborated from a lint top
+  # (tests/lint). Our own code: held to ZERO findings -- no baseline. A
+  # waiver needs a reason written next to it in lint-waivers.yaml.
+  - name: lint-top
+    uses: std.FileSet
+    with:
+      type: systemVerilogSource
+      base: tests/lint
+      include: [chi_lint_top.sv]
+
+  - name: lint
+    uses: hdllint.Rtl
+    needs: [src-rtl, lint-top]
+    with:
+      top: [chi_lint_top]
+      waivers: lint-waivers.yaml
+
+  # The checked-in src/gen/chi_flow_tables_pkg.sv is exactly what
+  # tables/gen_flow_tables.py makes from tables/chi_flows.yaml (design §9 F3).
+  # After editing the yaml: python3 tables/gen_flow_tables.py
+  - name: gen-tables-check
+    uptodate: false
+    shell: bash
+    run: python3 "${{ rootdir }}/tables/gen_flow_tables.py" --check
+
+  - root: tables-check
+    desc: The generated flow tables are up to date with tables/chi_flows.yaml
+    needs: [gen-tables-check]
+
+  # Formal (tests/formal/flow.yaml): BMC, k-induction, cover, teeth.
+  - root: fv
+    desc: Back-to-back formal BMC of the link-layer cores
+    needs: [formal.bmc]
+  - root: fv-prove
+    desc: k-induction proof of the link-layer control and credit properties
+    needs: [formal.prove]
+  - root: fv-cover
+    desc: Reachability of link-up, traffic, LCrdReturn, deactivation, re-activation
+    needs: [formal.cover]
+  - root: fv-teeth
+    desc: Planted-bug check -- every mutant must be caught
+    needs: [formal.teeth]
+  - root: fv-sizing
+    desc: Credit sizing -- smallest receive DEPTH that sustains one flit per cycle
+    needs: [formal.sizing]
+
+  # Transaction-level proofs of the flow automaton (design §9 F4,
+  # docs/tl-formal-findings.md): fw-hdl's formal SVUnit flow over every
+  # request and every 8-message sequence, plus covers. ~10 s.
+  - name: fv-tl-run
+    uptodate: false
+    shell: bash
+    run: python3 "${{ rootdir }}/tests/formal_tl/run.py" -o "$TASK_RUNDIR"
+
+  - root: fv-tl
+    desc: Transaction-level proofs of the flow automaton (properties and covers)
+    needs: [fv-tl-run]
+
+  # Every suite in every view: `dfm run tests --tests l1_basic --views tlm`.
+  - override: tests
+    needs: [suites.l1-basic, suites.l0-link, suites.l2-rn-sn, suites.l2-checker-teeth]
+
+  # What CI runs on every commit.
+  - override: smoke
+    needs: [suites.l1-basic, suites.l0-link, suites.l2-rn-sn, suites.l2-checker-teeth]

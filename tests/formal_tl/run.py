@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Prove the transaction-level properties of the flow automaton (design §9 F4).
+
+Runs fw-hdl's formal SVUnit prover (python -m fw.hdl.formal) on
+chi_flow_fsm_unit_test.sv and reads its results:
+
+  property (any other test)   proven = pass; counterexample = FAIL
+  cover_<goal>                counterexample = reached (the witness is
+                              printed as a message sequence); proven =
+                              UNREACHABLE, a failure: some property above
+                              may hold only vacuously
+
+  run.py [-o DIR] [--solver S] [--timeout T] [-k PATTERN] [--tables PKG] [-q]
+
+--tables proves against another generated chi_flow_tables_pkg.sv (used by
+tables/table_teeth.py --formal). Exit status 0 when every property is proven
+and every cover reached.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import show_cex  # noqa: E402
+
+SVUNIT = os.path.join(ROOT, "packages", "svunit", "svunit_base")
+TEST = os.path.join(HERE, "chi_flow_fsm_unit_test.sv")
+
+
+def sources(tables):
+    return [os.path.join(SVUNIT, "junit-xml", "junit_xml.sv"),
+            os.path.join(SVUNIT, "svunit_pkg.sv"),
+            os.path.join(ROOT, "src", "types", "chi_types_pkg.sv"),
+            tables or os.path.join(ROOT, "src", "gen", "chi_flow_tables_pkg.sv"),
+            os.path.join(ROOT, "src", "flow", "chi_flow_fsm_pkg.sv"),
+            os.path.join(ROOT, "tests", "oracle", "chi_spec_oracle_pkg.sv")]
+
+
+def test_names():
+    """Every test of the file: `SVTEST(x) and `FF_COVER(x, ...) (cover_x)."""
+    out = []
+    for line in open(TEST):
+        for mac, pre in (("`SVTEST(", ""), ("`FF_COVER(", "cover_")):
+            if mac in line and "``" not in line:
+                out.append(pre + line.split(mac)[1].split(")")[0].split(",")[0].strip())
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-o", dest="workdir", default="formal_tl.d")
+    ap.add_argument("--solver", default="bitwuzla")
+    ap.add_argument("--timeout", type=float, default=300)
+    ap.add_argument("-k", dest="pattern", action="append", default=[],
+                    help="only the tests whose name contains PATTERN (repeatable)")
+    ap.add_argument("--tables", help="another generated chi_flow_tables_pkg.sv")
+    ap.add_argument("-q", dest="quiet", action="store_true", help="no witnesses")
+    a = ap.parse_args()
+
+    os.makedirs(a.workdir, exist_ok=True)
+    for f in os.listdir(a.workdir):          # stale counterexamples
+        if f.endswith(".cex.json"):
+            os.remove(os.path.join(a.workdir, f))
+    cmd = [sys.executable, "-m", "fw.hdl.formal", *sources(a.tables),
+           "-I", SVUNIT, "-I", os.path.join(SVUNIT, "junit-xml"),
+           "--tests", TEST, "--solver", a.solver, "--timeout", str(a.timeout),
+           "-o", a.workdir]
+    for n in test_names():
+        if any(p in n for p in a.pattern):
+            cmd += ["--test", n]
+    t0 = time.time()
+    p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    res_path = os.path.join(a.workdir, "results.json")
+    if not os.path.exists(res_path):
+        sys.stdout.write(p.stdout)
+        return 2
+    results = json.load(open(res_path))["results"]
+
+    bad = 0
+    names = show_cex.enums()
+    print("%-16s %-40s %8s" % ("result", "test", "seconds"))
+    for r in results:
+        cover = r["test"].startswith("cover_")
+        st = r["status"]
+        if cover:
+            verdict = {"counterexample": "reached", "proven": "UNREACHABLE"}.get(st, st.upper())
+            ok = st == "counterexample"
+        else:
+            verdict = {"proven": "proven", "counterexample": "COUNTEREXAMPLE"}.get(st, st.upper())
+            ok = st == "proven"
+        bad += not ok
+        print("%-16s %-40s %8.2f" % (verdict, r["test"], r["seconds"]))
+        if st not in ("proven", "counterexample"):
+            print("    %s" % r.get("message", ""))
+    print("%d tests, %d not as required (%.1fs, %s)"
+          % (len(results), bad, time.time() - t0, a.solver))
+
+    if not a.quiet:
+        for r in results:
+            if r["status"] == "counterexample":
+                cex = os.path.join(a.workdir, r["test"] + ".cex.json")
+                print()
+                print("%s %s:" % ("witness" if r["test"].startswith("cover_") else "COUNTEREXAMPLE",
+                                  r["test"]))
+                show_cex.show(cex, names)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

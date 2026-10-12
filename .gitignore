@@ -216,3 +216,27 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+
+# ---> fw-proto-chi
+# The CHI specification is Arm's text: it is kept beside the repo for
+# reference and must never be committed.
+IHI*
+# IVPM-managed dependencies and dfm run directories
+packages/
+node_modules
+rundir/
+# local build/run scratch
+tests/socket/obj/
+tests/formal/teeth_work/
+tests/formal/sizing_work*
+# CI and developers load packages/ through direnv: keep the .envrc tracked.
+!.envrc
+# The test envs (the Python section's env/ would hide them).
+!tests/env/
+ci-reports/
+.ci-venv/
+
+.agents/
+.claude/
+.codex/
+.cursor/

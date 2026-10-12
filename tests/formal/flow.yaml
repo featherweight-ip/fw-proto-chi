@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://dv-flow.github.io/flow.dv.schema.json
+#
+# Back-to-back formal proof of the link-layer cores (design §7.3, F1).
+#   dfm run fv          BMC of every assertion (cores + checkers + contract)
+#   dfm run fv-prove    k-induction: the same properties, unbounded
+#   dfm run fv-cover    reachability (link up, traffic, LCrdReturn, deact, re-up)
+#   dfm run fv-teeth    each planted bug must be caught (tests/formal/teeth.sh)
+fragment:
+  name: formal
+
+  tasks:
+  - name: sv2v
+    uptodate: false
+    shell: bash
+    run: |
+      set -e
+      OUT="$TASK_RUNDIR/chi_link_fv.v"
+      sv2v --exclude=Assert -DFORMAL \
+        "${{ rootdir }}/src/cores/chi_link_tx_core.sv" \
+        "${{ rootdir }}/src/cores/chi_link_rx_core.sv" \
+        "${{ rootdir }}/src/cores/chi_link_ctrl_core.sv" \
+        "${{ rootdir }}/src/cores/chi_link_checker.sv" \
+        "${{ rootdir }}/src/cores/chi_link_ctrl_checker.sv" \
+        "${{ rootdir }}/tests/formal/chi_link_fv.sv" > "$OUT"
+      dfm-out fileset --filetype verilogSource --basedir "$TASK_RUNDIR" chi_link_fv.v
+
+  - name: bmc
+    uses: formal.sby.BMC
+    needs: [sv2v]
+    with:
+      top: chi_link_fv
+      depth: 30
+
+  # formal.sby has no prove mode; run_sby.sh is the same SymbiYosys run.
+  # Data integrity is BMC-only (PROPERTIES.md), so prove compiles it out.
+  - name: prove
+    uptodate: false
+    shell: bash
+    run: |
+      set -e
+      FV_DEFINES=-DFV_CONTROL_ONLY "${{ rootdir }}/tests/formal/run_sby.sh" prove 20 "$TASK_RUNDIR"
+
+  - name: cover
+    uses: formal.sby.Cover
+    needs: [sv2v]
+    with:
+      top: chi_link_fv
+      depth: 40
+
+  - name: teeth
+    uptodate: false
+    shell: bash
+    run: |
+      set -e
+      "${{ rootdir }}/tests/formal/teeth.sh" "$TASK_RUNDIR"
+
+  # Credit sizing by formal (design §9 F10): the smallest receive DEPTH at
+  # which a channel sustains one flit per cycle. Prints one line per DEPTH.
+  - name: sizing
+    uptodate: false
+    shell: bash
+    run: |
+      "${{ rootdir }}/tests/formal/credit_sizing.sh" "$TASK_RUNDIR/work" 7 | tee "$TASK_RUNDIR/sizing.txt"
