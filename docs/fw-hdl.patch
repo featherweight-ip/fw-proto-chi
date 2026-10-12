@@ -1,0 +1,660 @@
+diff --git a/flow.yaml b/flow.yaml
+index a0b5490..08318c7 100644
+--- a/flow.yaml
++++ b/flow.yaml
+@@ -31,6 +31,8 @@ package:
+     - dbg_op.dbg-op
+     - dbg_op.dbg-op-off
+     - intf_pc.intf-pc
++    - socket.socket
++    - root_restart.root-restart
+     - put_proto.put-proto
+     - reg_bus.reg-bus
+     - reg_core.reg-core
+@@ -59,6 +61,8 @@ package:
+   - tests/blinky/flow.yaml
+   - tests/clock_domain/flow.yaml
+   - tests/intf_pc/flow.yaml
++  - tests/socket/flow.yaml
++  - tests/root_restart/flow.yaml
+   - tests/put_proto/flow.yaml
+   - tests/root_param/flow.yaml
+   - tests/rv_proto/flow.yaml
+diff --git a/src/fw_component.svh b/src/fw_component.svh
+index 6f1a288..3e4f4a2 100644
+--- a/src/fw_component.svh
++++ b/src/fw_component.svh
+@@ -169,6 +169,18 @@ class fw_component implements fw_elaboratable;
+         m_bind.push_back(b);
+     endfunction
+ 
++    // Withdraw an endpoint from the bind map. A composite endpoint (an
++    // fw_socket / fw_mirror) registers ITSELF and withdraws the port and
++    // export it is made of, so the map shows one link rather than two edges.
++    function void remove_bindable(fw_dbg_bindable b);
++        foreach (m_bind[i]) begin
++            if (m_bind[i] == b) begin
++                m_bind.delete(i);
++                return;
++            end
++        end
++    endfunction
++
+     // Register something that emits but is not a component, so do_build() can
+     // hand it this component's resolved context.
+     function void add_contextual(fw_dbg_contextual c);
+diff --git a/src/fw_component_root.svh b/src/fw_component_root.svh
+index dd13e5a..01b47c3 100644
+--- a/src/fw_component_root.svh
++++ b/src/fw_component_root.svh
+@@ -6,6 +6,13 @@ typedef class fw_dbg_console;   // declared later in the package (needs the doma
+ class fw_component_root #(type Tb=fw_component) extends Tb;
+     std::process            m_proc;
+ 
++    // Set once build and connect are complete and the run phase is being
++    // launched: the point from which a testbench may use the tree's API
++    // handles (every `port.t` is resolved). Wait on it rather than on time.
++    bit                     elaborated;
++
++    local bit               m_kill_req;
++
+     function new(string name);
+         super.new(name, null);
+     endfunction
+@@ -47,9 +54,19 @@ class fw_component_root #(type Tb=fw_component) extends Tb;
+         // export bound, every runnable registered -- and nothing has run yet.
+         emit_bind_map();
+ 
++        elaborated = 1'b1;
++
+         // Launch every runnable in the tree -- including the root's own run() if
+         // the root component is itself a runnable (fork happens inside do_run).
+         do_run();
++
++        // Every run() was forked from THIS process, so they and anything they
++        // fork in turn are its descendants. Stay here until kill() asks, then
++        // end them all with `disable fork`. (process::kill() on this process
++        // alone does not reliably take its descendants with it -- Verilator
++        // 5.052 leaves them running.)
++        wait (m_kill_req);
++        disable fork;
+     endtask
+ 
+     // Emit the static bind-map artifact (design §9).
+@@ -103,8 +120,10 @@ class fw_component_root #(type Tb=fw_component) extends Tb;
+         $display("%s", fw_dbg_track::report());
+     endfunction
+ 
++    // Tear the tree's processes down (see start()). Returns once they are gone.
+     virtual task kill();
+-        m_proc.kill();
++        m_kill_req = 1'b1;
++        #0;
+     endtask
+ 
+ endclass
+diff --git a/src/fw_hdl_macros.svh b/src/fw_hdl_macros.svh
+index 015d7cb..0ea9de2 100644
+--- a/src/fw_hdl_macros.svh
++++ b/src/fw_hdl_macros.svh
+@@ -87,4 +87,67 @@
+     `undef __fw_root_clock \
+     `undef __fw_root_reset
+ 
++// ----------------------------------------------------------------------
++// Socket/mirror implementation templates (design §3.3) and root binds (§3.4).
++//
++// ~FW_SOCKET_IMP_BEGIN(I, E, IMP, NAME)~ ... ~FW_SOCKET_IMP_END(NAME)~
++//   Opens a nested class ~NAME_imp_t~ that extends ~fw_socket #(I, E)~ AND
++//   implements E, so one object is both the socket and its inbound imp. The
++//   protocol macro supplies the E methods between BEGIN and END, each
++//   redirecting to ~m_imp.NAME_<method>()~. END closes the class and declares
++//   the member NAME, so the protocol macro's call needs a trailing semicolon.
++//   Construct the member in build(): ~NAME = new(this);~
++//
++// ~FW_MIRROR_IMP_BEGIN(I, E, IMP, NAME)~ ... ~FW_MIRROR_IMP_END(NAME)~
++//   The same for a mirror: extends ~fw_mirror #(I, E)~, implements I.
++// ----------------------------------------------------------------------
++
++`define FW_SOCKET_IMP_BEGIN(I, E, IMP, NAME) \
++    class NAME``_imp_t extends fw_socket #(I, E) implements E; \
++        local IMP m_imp; \
++        function new(IMP imp); \
++            super.new(`"NAME`", imp, this); \
++            m_imp = imp; \
++        endfunction
++
++`define FW_SOCKET_IMP_END(NAME) \
++    endclass \
++    NAME``_imp_t NAME
++
++`define FW_MIRROR_IMP_BEGIN(I, E, IMP, NAME) \
++    class NAME``_imp_t extends fw_mirror #(I, E) implements I; \
++        local IMP m_imp; \
++        function new(IMP imp); \
++            super.new(`"NAME`", imp, this); \
++            m_imp = imp; \
++        endfunction
++
++`define FW_MIRROR_IMP_END(NAME) \
++    endclass \
++    NAME``_imp_t NAME
++
++// ----------------------------------------------------------------------
++// Root binds for a link endpoint (use inside `fw_root_begin/end).
++//
++//   `fw_root_bind_socket(socket_ep, if_path, bridge_t)
++//        endpoint is a SOCKET; bridge_t is the matching MIRROR over pins.
++//   `fw_root_bind_mirror(mirror_ep, if_path, bridge_t)
++//        endpoint is a MIRROR; bridge_t is the matching SOCKET over pins.
++//
++// As with the one-way binds, the suffix names the endpoint's kind, and the
++// bridge's constructor is new(name, parent, vif). One line binds both
++// directions of the link.
++// ----------------------------------------------------------------------
++`define fw_root_bind_socket(socket_ep, if_path, bridge_t) \
++    begin \
++        bridge_t __fw_bridge = new(`"socket_ep`", this, if_path); \
++        socket_ep.connect(__fw_bridge); \
++    end
++
++`define fw_root_bind_mirror(mirror_ep, if_path, bridge_t) \
++    begin \
++        bridge_t __fw_bridge = new(`"mirror_ep`", this, if_path); \
++        mirror_ep.connect(__fw_bridge); \
++    end
++
+ `endif /* INCLUDED_FW_HDL_MACROS_SVH */
+diff --git a/src/fw_hdl_pkg.sv b/src/fw_hdl_pkg.sv
+index 2bff371..175aca4 100644
+--- a/src/fw_hdl_pkg.sv
++++ b/src/fw_hdl_pkg.sv
+@@ -37,6 +37,10 @@ package fw_hdl_pkg;
+     `include "fw_component_param.svh"
+     `include "fw_component_root.svh"
+     `include "fw_component_root_param.svh"
++    // Bidirectional link pair: an fw_port and an fw_export bound as one,
++    // typed by the API pair <I, E> (fw_socket calls I, provides E; fw_mirror
++    // the reverse).
++    `include "fw_socket.svh"
+ 
+     // The debug tree: a domain is an fw_export carrying fw_dbg_listener_if, so
+     // it lands here, after the deferred-binding wrappers and fw_component.
+diff --git a/src/fw_root.sv b/src/fw_root.sv
+index 6bd8790..032ee5f 100644
+--- a/src/fw_root.sv
++++ b/src/fw_root.sv
+@@ -19,16 +19,17 @@ module fw_root #(
+     always @(posedge clock or posedge reset) begin
+         if (reset) begin
+             in_reset <= 1'b1;
++            // Reset tears the tree down: kill() ends the process that ran
++            // start(), and with it every process the run phase forked. The
++            // next reset release builds a fresh tree.
+             if (root != null) begin
+                 root.kill();
+-                $display("TODO: kill root");
+                 root = null;
+             end
+         end else begin
+             if (in_reset) begin
+                 automatic string path = $sformatf("%m");
+                 automatic fw_clock_xtor_bridge clk_dom;
+-                $display("TODO: Create root");
+                 in_reset <= 1'b0;
+                 root = new(path);
+                 // Seat the root component's clock domain before start() so the
+diff --git a/src/fw_socket.svh b/src/fw_socket.svh
+new file mode 100644
+index 0000000..5547753
+--- /dev/null
++++ b/src/fw_socket.svh
+@@ -0,0 +1,152 @@
++typedef class fw_mirror;
++
++// A *socket* is one side of a bidirectional link (design §3).
++//
++// fw_socket #(I, E) CALLS the I API and PROVIDES the E API. Its peer is an
++// fw_mirror #(I, E) -- the same type pair -- which calls E and provides I. Both
++// sides name the link by one <I, E>, so there is no "which way round are the
++// parameters" question, and connecting a socket to anything but the mirror of
++// the same pair is a compile error.
++//
++// A socket is a typed pairing of an ordinary fw_port #(I) and fw_export #(E);
++// it adds no resolution machinery. Outbound calls go through `t`, resolved once
++// in do_connect() exactly as fw_port::t is. Inbound calls land on the E imp
++// given at construction -- normally the socket subclass itself, stamped by
++// `FW_SOCKET_IMP_BEGIN/END (see fw_hdl_macros.svh).
++//
++// A socket is MANDATORY: an unbound one fails at connect, naming itself and
++// dumping the bind map (the fw_port diagnostic). There is no half-bound link.
++//
++// In the bind map a socket is ONE endpoint (role "socket", provider = the
++// peer it was connected to), not the port and export it is made of.
++class fw_socket #(type I = int, type E = int) implements fw_elaboratable, fw_dbg_bindable;
++    I               t;       // outbound imp, resolved in do_connect()
++    fw_port   #(I)  imp_p;   // what this side calls
++    fw_export #(E)  exp_x;   // what this side provides
++
++    protected string       m_name;
++    protected fw_component m_parent;
++    string                 m_peer;   // full path of what this side was connected to (bind map)
++
++    function new(string name, fw_component parent, E imp = null);
++        m_name   = name;
++        m_parent = parent;
++        imp_p  = new({name, ".i"}, parent);
++        exp_x  = new({name, ".e"}, parent, imp);
++        if (parent != null) begin
++            parent.add_elaboratable(this);
++            parent.remove_bindable(imp_p);
++            parent.remove_bindable(exp_x);
++            parent.add_bindable(this);
++        end
++    endfunction
++
++    // --- fw_dbg_bindable ------------------------------------------------------
++    virtual function string bind_name();      return m_name;                endfunction
++    virtual function string bind_role();      return "socket";              endfunction
++    virtual function bit    bind_connected(); return imp_p.is_connected();  endfunction
++    virtual function bit    bind_resolved();  return t != null;             endfunction
++    virtual function string bind_provider();  return m_peer;                endfunction
++
++    function string get_name();
++        return m_name;
++    endfunction
++
++    function string full_name();
++        return (m_parent != null) ? {m_parent.get_full_name(), ".", m_name} : m_name;
++    endfunction
++
++    // Peer bind: one call wires both directions. Either side may initiate it;
++    // fw_mirror::connect(s) is the same edge pair.
++    function void connect(fw_mirror #(I, E) m);
++        imp_p.connect(m.exp_x);     // I calls go to the mirror's I imp
++        m.imp_p.connect(exp_x);     // E calls come back to this socket
++        m_peer   = m.full_name();
++        m.m_peer = full_name();
++    endfunction
++
++    // Hierarchical bind: expose this INNER socket as an OUTER socket of the
++    // same type, held by an enclosing component. Port->port goes up; the
++    // outer export forwards down to this one.
++    function void connect_up(fw_socket #(I, E) outer);
++        imp_p.connect(outer.imp_p);
++        outer.exp_x.connect(exp_x);
++        m_peer = {"^", outer.full_name()};
++    endfunction
++
++    // Replace the inbound imp after construction (for a component that builds
++    // the socket before the object that implements E exists).
++    function void set_imp(E imp);
++        exp_x.set_imp(imp);
++    endfunction
++
++    // --- fw_elaboratable ------------------------------------------------------
++    virtual function void do_build();
++    endfunction
++
++    // get_if() rather than reading imp_p.t: an unbound socket must fail here,
++    // loudly and by name, not as a null dereference on first use.
++    virtual function void do_connect();
++        t = imp_p.get_if();
++    endfunction
++endclass
++
++// A *mirror* is the other side of a socket's link: fw_mirror #(I, E) CALLS E
++// and PROVIDES I. See fw_socket.
++class fw_mirror #(type I = int, type E = int) implements fw_elaboratable, fw_dbg_bindable;
++    E               t;       // outbound imp, resolved in do_connect()
++    fw_port   #(E)  imp_p;
++    fw_export #(I)  exp_x;
++
++    protected string       m_name;
++    protected fw_component m_parent;
++    string                 m_peer;
++
++    function new(string name, fw_component parent, I imp = null);
++        m_name   = name;
++        m_parent = parent;
++        imp_p  = new({name, ".e"}, parent);
++        exp_x  = new({name, ".i"}, parent, imp);
++        if (parent != null) begin
++            parent.add_elaboratable(this);
++            parent.remove_bindable(imp_p);
++            parent.remove_bindable(exp_x);
++            parent.add_bindable(this);
++        end
++    endfunction
++
++    virtual function string bind_name();      return m_name;                endfunction
++    virtual function string bind_role();      return "mirror";              endfunction
++    virtual function bit    bind_connected(); return imp_p.is_connected();  endfunction
++    virtual function bit    bind_resolved();  return t != null;             endfunction
++    virtual function string bind_provider();  return m_peer;                endfunction
++
++    function string get_name();
++        return m_name;
++    endfunction
++
++    function string full_name();
++        return (m_parent != null) ? {m_parent.get_full_name(), ".", m_name} : m_name;
++    endfunction
++
++    function void connect(fw_socket #(I, E) s);
++        s.connect(this);
++    endfunction
++
++    function void connect_up(fw_mirror #(I, E) outer);
++        imp_p.connect(outer.imp_p);
++        outer.exp_x.connect(exp_x);
++        m_peer = {"^", outer.full_name()};
++    endfunction
++
++    function void set_imp(I imp);
++        exp_x.set_imp(imp);
++    endfunction
++
++    virtual function void do_build();
++    endfunction
++
++    virtual function void do_connect();
++        t = imp_p.get_if();
++    endfunction
++endclass
+diff --git a/tests/root_restart/flow.yaml b/tests/root_restart/flow.yaml
+new file mode 100644
+index 0000000..75934fc
+--- /dev/null
++++ b/tests/root_restart/flow.yaml
+@@ -0,0 +1,25 @@
++# yaml-language-server: $schema=https://dv-flow.github.io/flow.dv.schema.json
++fragment:
++  name: root_restart
++
++  tasks:
++  # fw_root restart: a reset mid-run kills the whole tree (every forked
++  # process) and reset release builds and elaborates a fresh one.
++  - name: root-restart-tb
++    uses: std.FileSet
++    with:
++      type: systemVerilogSource
++      include:
++      - root_restart_tb.sv
++      incdirs:
++      - .
++
++  - name: root-restart-img
++    uses: hdlsim.vlt.SimImage
++    needs: [hdl.sv-src, root-restart-tb]
++    with:
++      top: [root_restart_tb]
++
++  - name: root-restart
++    uses: hdlsim.vlt.SimRun
++    needs: [root-restart-img]
+diff --git a/tests/root_restart/root_restart_tb.sv b/tests/root_restart/root_restart_tb.sv
+new file mode 100644
+index 0000000..2f26c9e
+--- /dev/null
++++ b/tests/root_restart/root_restart_tb.sv
+@@ -0,0 +1,74 @@
++// fw_root restart: a reset mid-run tears the whole tree down -- every process
++// it forked, at any depth -- and reset release builds a fresh one. Also the
++// `elaborated` flag a testbench waits on before using the tree.
++`include "fw_hdl_macros.svh"
++
++package root_restart_pkg;
++    import fw_hdl_pkg::*;
++
++    // Counts ticks in its own run(), and in a grandchild process it forks.
++    class ticker extends fw_component implements fw_runnable;
++        int n, n_child;
++        function new(string name, fw_component parent);
++            super.new(name, parent);
++            add_runnable(this);
++        endfunction
++        task run();
++            fork
++                forever begin tick(); n_child++; end
++            join_none
++            forever begin tick(); n++; end
++        endtask
++    endclass
++
++    class top extends fw_component;
++        ticker t;
++        function new(string name, fw_component parent); super.new(name, parent); endfunction
++        function void build(); t = new("t", this); endfunction
++    endclass
++endpackage
++
++module root_restart_tb;
++    import fw_hdl_pkg::*;
++    import root_restart_pkg::*;
++
++    reg clock = 0, reset = 1;
++    always #5 clock = ~clock;
++
++    `fw_root_begin(top, u_root, clock, reset)
++    `fw_root_end
++
++    initial begin
++        int   errs = 0;
++        top_bind first;
++        int   n0, c0;
++
++        repeat (2) @(posedge clock);
++        reset = 0;
++        wait (u_root.root != null && u_root.root.elaborated);
++        first = u_root.root;
++        repeat (10) @(posedge clock);
++        if (first.t.n < 5) begin errs++; $display("FAIL: first tree not running (n=%0d)", first.t.n); end
++
++        // Reset mid-run: the first tree must stop, all of it.
++        reset = 1;
++        repeat (2) @(posedge clock);
++        n0 = first.t.n; c0 = first.t.n_child;
++        repeat (5) @(posedge clock);
++        if (first.t.n != n0)       begin errs++; $display("FAIL: old run() still running"); end
++        if (first.t.n_child != c0) begin errs++; $display("FAIL: old forked process still running"); end
++        if (u_root.root != null)   begin errs++; $display("FAIL: root not cleared in reset"); end
++
++        // Release: a NEW tree, elaborated and running from zero.
++        reset = 0;
++        wait (u_root.root != null && u_root.root.elaborated);
++        if (u_root.root == first) begin errs++; $display("FAIL: same root object after restart"); end
++        repeat (10) @(posedge clock);
++        if (u_root.root.t.n < 5)  begin errs++; $display("FAIL: new tree not running"); end
++        if (first.t.n != n0)      begin errs++; $display("FAIL: old tree woke up"); end
++
++        if (errs == 0) $display("PASS: root_restart_tb");
++        else           $fatal(1, "FAIL: root_restart_tb (%0d)", errs);
++        $finish;
++    end
++endmodule
+diff --git a/tests/socket/flow.yaml b/tests/socket/flow.yaml
+new file mode 100644
+index 0000000..5a204cc
+--- /dev/null
++++ b/tests/socket/flow.yaml
+@@ -0,0 +1,26 @@
++# yaml-language-server: $schema=https://dv-flow.github.io/flow.dv.schema.json
++fragment:
++  name: socket
++
++  tasks:
++  # fw_socket / fw_mirror: peer bind from either side, hierarchical bind
++  # (connect_up), calls in both directions. Build with -DNEG_SOCK_SOCK or
++  # -DNEG_MISMATCH to see the mispaired binds rejected at compile time.
++  - name: socket-tb
++    uses: std.FileSet
++    with:
++      type: systemVerilogSource
++      include:
++      - socket_tb.sv
++      incdirs:
++      - .
++
++  - name: socket-img
++    uses: hdlsim.vlt.SimImage
++    needs: [hdl.sv-src, socket-tb]
++    with:
++      top: [socket_tb]
++
++  - name: socket
++    uses: hdlsim.vlt.SimRun
++    needs: [socket-img]
+diff --git a/tests/socket/socket_tb.sv b/tests/socket/socket_tb.sv
+new file mode 100644
+index 0000000..e745491
+--- /dev/null
++++ b/tests/socket/socket_tb.sv
+@@ -0,0 +1,147 @@
++// fw_socket / fw_mirror: peer bind from either side,
++// hierarchical forwarding (connect_up), and calls in both directions. Pure
++// TLM -- no pins -- so the tree is driven by fw_root with no bind lines.
++`include "fw_hdl_macros.svh"
++
++package socket_tb_pkg;
++    import fw_hdl_pkg::*;
++
++    // Two one-method APIs, one per direction.
++    interface class ping_if;
++        pure virtual task ping(input int v);
++    endclass
++    interface class pong_if;
++        pure virtual task pong(input int v);
++    endclass
++
++    // Kernel-macro-only IMPs (a protocol would wrap these in its own macro).
++    `define PP_SOCKET_IMP(IMP, NAME) \
++        `FW_SOCKET_IMP_BEGIN(ping_if, pong_if, IMP, NAME) \
++            virtual task pong(input int v); m_imp.NAME``_pong(v); endtask \
++        `FW_SOCKET_IMP_END(NAME)
++    `define PP_MIRROR_IMP(IMP, NAME) \
++        `FW_MIRROR_IMP_BEGIN(ping_if, pong_if, IMP, NAME) \
++            virtual task ping(input int v); m_imp.NAME``_ping(v); endtask \
++        `FW_MIRROR_IMP_END(NAME)
++
++    // Calls ping, receives pong.
++    class pinger extends fw_component implements fw_runnable;
++        int got[$];
++        `PP_SOCKET_IMP(pinger, lnk);
++        function new(string name, fw_component parent);
++            super.new(name, parent);
++            add_runnable(this);
++        endfunction
++        function void build(); lnk = new(this); endfunction
++        task run();
++            for (int i = 0; i < 3; i++) lnk.t.ping(i);
++        endtask
++        task lnk_pong(input int v); got.push_back(v); endtask
++    endclass
++
++    // Receives ping, answers pong (from inside the inbound call).
++    class ponger extends fw_component;
++        int got[$];
++        `PP_MIRROR_IMP(ponger, lnk);
++        function new(string name, fw_component parent); super.new(name, parent); endfunction
++        function void build(); lnk = new(this); endfunction
++        task lnk_ping(input int v);
++            got.push_back(v);
++            lnk.t.pong(v + 100);
++        endtask
++    endclass
++
++    // A wrapper that exposes its inner pinger's socket as its own (connect_up).
++    class pinger_wrap extends fw_component;
++        pinger inner;
++        fw_socket #(ping_if, pong_if) lnk;
++        function new(string name, fw_component parent); super.new(name, parent); endfunction
++        function void build();
++            inner = new("inner", this);
++            lnk   = new("lnk", this);
++        endfunction
++        function void connect(); inner.lnk.connect_up(lnk); endfunction
++    endclass
++
++    class top extends fw_component implements fw_runnable;
++        pinger      a;   // socket side initiates the bind
++        ponger      b;
++        pinger_wrap c;   // hierarchical socket, mirror side initiates
++        ponger      d;
++        bit         done;
++        function new(string name, fw_component parent);
++            super.new(name, parent);
++            add_runnable(this);
++        endfunction
++        function void build();
++            a = new("a", this); b = new("b", this);
++            c = new("c", this); d = new("d", this);
++        endfunction
++        function void connect();
++            a.lnk.connect(b.lnk);
++            d.lnk.connect(c.lnk);
++`ifdef NEG_SOCK_SOCK
++            a.lnk.connect(c.lnk);          // socket to socket: must not compile
++`endif
++`ifdef NEG_MISMATCH
++            begin fw_mirror #(pong_if, ping_if) m = new("m", this); a.lnk.connect(m); end  // swapped <I,E>
++`endif
++        endfunction
++        task run();
++            #10;
++            done = 1;
++        endtask
++    endclass
++endpackage
++
++module socket_tb;
++    import fw_hdl_pkg::*;
++    import socket_tb_pkg::*;
++
++
++    reg clock = 0, reset = 1;
++    always #5 clock = ~clock;
++    initial begin
++        repeat (2) @(posedge clock);
++        reset = 0;
++    end
++
++    function automatic bit has(string s, string sub);
++        for (int i = 0; i + sub.len() <= s.len(); i++)
++            if (s.substr(i, i + sub.len() - 1) == sub) return 1;
++        return 0;
++    endfunction
++
++    `fw_root_begin(top, u_root, clock, reset)
++    `fw_root_end
++
++    initial begin
++        int errs = 0;
++        wait (u_root.root != null);
++        wait (u_root.root.done);
++        if (u_root.root.b.got != '{0, 1, 2})          begin errs++; $display("FAIL: b.got"); end
++        if (u_root.root.a.got != '{100, 101, 102})    begin errs++; $display("FAIL: a.got"); end
++        if (u_root.root.d.got != '{0, 1, 2})          begin errs++; $display("FAIL: d.got"); end
++        if (u_root.root.c.inner.got != '{100, 101, 102}) begin errs++; $display("FAIL: c.inner.got"); end
++        // The bind map shows each link as one endpoint, named by its peer.
++        begin
++            string j, want[$], a_path, b_path, c_path;
++            j      = u_root.root.bind_map_json();
++            a_path = u_root.root.a.lnk.full_name();
++            b_path = u_root.root.b.lnk.full_name();
++            c_path = u_root.root.c.lnk.full_name();
++            want = '{
++                // a's socket names b's mirror, and the reverse
++                {"\"role\":\"socket\",\"connected\":true,\"provider\":\"", b_path, "\",\"resolved\":true"},
++                {"\"role\":\"mirror\",\"connected\":true,\"provider\":\"", a_path, "\",\"resolved\":true"},
++                // c's inner socket forwards up to c's own
++                {"\"provider\":\"^", c_path, "\""}};
++            foreach (want[i]) if (!has(j, want[i])) begin errs++; $display("FAIL: bind map lacks %s", want[i]); end
++            if (has(j, "lnk.i") || has(j, "lnk.e")) begin errs++; $display("FAIL: bind map shows socket internals"); end
++            if (errs != 0) u_root.root.dump_bind_map();
++        end
++        if (errs == 0) $display("PASS: socket_tb");
++        else           $fatal(1, "FAIL: socket_tb (%0d)", errs);
++        $finish;
++    end
++endmodule

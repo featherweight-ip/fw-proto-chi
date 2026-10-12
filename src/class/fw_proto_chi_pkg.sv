@@ -11,6 +11,7 @@ package fw_proto_chi_pkg;
     import chi_types_pkg::*;
     import chi_flow_tables_pkg::*;
     import chi_flow_fsm_pkg::*;
+    import chi_home_plan_pkg::*;
 
     `include "chi_l1_if.svh"
     `include "chi_link_ctrl_if.svh"

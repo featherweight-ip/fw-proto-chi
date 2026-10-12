@@ -1,0 +1,75 @@
+##########################################
+L2 and L3 — transactions and memory
+##########################################
+
+See :doc:`/guide/l2-transactions` for how these fit together.
+
+The transaction API
+===================
+
+.. autosvclass:: fw_proto_chi_pkg::chi_xact_if
+
+.. autosvsummary::
+   :packages: fw_proto_chi_pkg
+   :kinds: typedef
+   :files: class/chi_xact.svh
+
+.. autosvfunction:: fw_proto_chi_pkg::chi_xact_req_init
+.. autosvfunction:: fw_proto_chi_pkg::chi_xact_rsp_init
+
+Opcode classes
+--------------
+
+.. autosvfunction:: fw_proto_chi_pkg::chi_is_read
+.. autosvfunction:: fw_proto_chi_pkg::chi_is_write
+.. autosvfunction:: fw_proto_chi_pkg::chi_is_full_write
+
+Data packetization
+------------------
+
+IHI0050H B2.9.4: how a transaction's data splits into packets on a link of a
+given Data_Width, and B9.2.1: how poison travels with it.
+
+.. autosvfunction:: fw_proto_chi_pkg::chi_data_ids
+.. autosvfunction:: fw_proto_chi_pkg::chi_beat_offset
+.. autosvfunction:: fw_proto_chi_pkg::chi_window_be
+.. autosvfunction:: fw_proto_chi_pkg::chi_beat_from_line
+.. autosvfunction:: fw_proto_chi_pkg::chi_line_from_beat
+.. autosvfunction:: fw_proto_chi_pkg::chi_poison_to_beat
+.. autosvfunction:: fw_proto_chi_pkg::chi_poison_from_beat
+
+Implementation macro
+--------------------
+
+.. autosvsummary::
+   :kinds: macro
+   :files: class/chi_proto_macros.svh
+   :exclude: INCLUDED_CHI_PROTO_MACROS_SVH, FW_CHI_RN_SOCKET_IMP, FW_CHI_RN_MIRROR_IMP, FW_CHI_SN_SOCKET_IMP, FW_CHI_SN_MIRROR_IMP
+
+Requester
+=========
+
+.. autosvclass:: fw_proto_chi_pkg::chi_rn_adapter
+
+Completers
+==========
+
+.. autosvclass:: fw_proto_chi_pkg::chi_sn_adapter
+.. autosvclass:: fw_proto_chi_pkg::chi_completer_policy
+
+.. autosvclass:: fw_proto_chi_pkg::chi_test_home
+.. autosvclass:: fw_proto_chi_pkg::chi_home_policy
+
+.. autosvclass:: fw_proto_chi_pkg::chi_mem_model
+
+Helpers
+=======
+
+.. autosvclass:: fw_proto_chi_pkg::chi_id_pool
+.. autosvclass:: fw_proto_chi_pkg::chi_line_lock
+.. autosvclass:: fw_proto_chi_pkg::chi_txn_inbox
+
+L3 — memory
+===========
+
+.. autosvclass:: fw_proto_chi_pkg::chi_to_mem

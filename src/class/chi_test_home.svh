@@ -10,9 +10,10 @@
 // Which legal flow shape each transaction takes is the policy's choice, made
 // per request (chi_home_policy): retry or accept, DMT or not, combined or
 // separate read response, DWT or not, CompDBIDResp or DBIDResp + Comp, and
-// whether the PCrdGrant goes out before or after the RetryAck. A choice the
-// flow tables forbid for the request (chi_ft_dmt_ok, chi_ft_sep_ok,
-// chi_ft_dwt_ok) is never taken.
+// whether the PCrdGrant goes out before or after the RetryAck. What the Home
+// does with the draw, and every field value it decides, comes from the pure
+// functions of chi_home_plan_pkg, which tests/formal_tl proves accepted. A
+// choice the flow tables forbid for the request is never taken.
 //
 // Errors (B9.1.1, B9.1.3): set_error(addr, NDERR) makes the Home itself
 // answer requests to that line with NDERR, without going to the SN (which
@@ -72,8 +73,10 @@ class chi_test_home extends fw_component implements fw_runnable;
     endfunction
 
     // The Home answers requests to this line with e itself (OK clears it).
+    // An error only: EXOK is the result of an exclusive, not a fault.
     function void set_error(chi_addr_t addr, chi_resperr_e e);
-        if (e == CHI_RESPERR_OK) m_faults.delete(chi_line_lock::line_of(addr));
+        if (e == CHI_RESPERR_EXOK) error("set_error: EXOK is not an error");
+        else if (e == CHI_RESPERR_OK) m_faults.delete(chi_line_lock::line_of(addr));
         else                     m_faults[chi_line_lock::line_of(addr)] = e;
     endfunction
 
@@ -91,7 +94,7 @@ class chi_test_home extends fw_component implements fw_runnable;
         $display("%0t chi_test_home %s: ERROR %s", $time, get_full_name(), msg);
     endfunction
 
-    task run();
+    virtual task run();
         fork
             forever begin wait (m_q_rn_rsp.size() != 0); rn.t.rsp(m_q_rn_rsp.pop_front()); end
             forever begin wait (m_q_rn_dat.size() != 0); rn.t.dat(m_q_rn_dat.pop_front()); end
@@ -169,36 +172,51 @@ class chi_test_home extends fw_component implements fw_runnable;
         wait (ib.dats.size() >= n);
     endtask
 
-    // A request from the Home to the SN, for the original request f.
-    local function chi_req_flit_t req_to_sn(chi_req_flit_t f, chi_req_opcode_e op, chi_txnid_t hid);
+    // The request from the Home to the SN that plan p makes of request f.
+    local function chi_req_flit_t req_to_sn(chi_req_flit_t f, chi_hp_plan_t p, chi_txnid_t hid);
         chi_req_flit_t q = f;
         q.tgt_id = sn_id;
         q.src_id = home_id;
         q.txn_id = hid;
-        q.opcode = op;
+        q.opcode = p.sn_op;
+        q.order  = p.sn_order;
         q.allow_retry = 1'b1;
         q.pcrd_type   = '0;
         q.exp_comp_ack = 1'b0;
         q.rnid.return_nid      = home_id;
         q.rtxn.return_txn_id   = hid;
-        q.sattr.do_dwt         = 1'b0;
+        q.sattr.do_dwt         = p.dwt;
         return q;
     endfunction
 
     // ---- one request ------------------------------------------------------------
     task serve(chi_req_flit_t f, int unsigned ticket);
         chi_home_policy p = new();
+        chi_hp_draw_t   d;
+        chi_hp_plan_t   plan;
+        chi_resperr_e   fault;
         p.retry_pct = pol.retry_pct;
         p.comb_pct  = pol.comb_pct;
         p.dwt_pct   = pol.dwt_pct;
         if (!p.randomize()) error("policy randomization failed");
+        d.retry = p.retry;
+        d.dmt   = p.dmt;
+        d.sep   = p.sep_rsp;
+        d.comb  = p.comb_wr;
+        d.dwt   = p.dwt;
+        // Held until the request's effect is ordered at the SN: a write until
+        // the SN's Comp, a read until the SN has accepted it (ReadReceipt) or
+        // returned its data. Later same-line requests wait their turn; a
+        // retried request takes its turn too, to keep the ticket order intact.
+        m_lines.wait_turn(f.addr, ticket);
+        fault = fault_at(f.addr);
+        plan  = chi_hp_plan(f.opcode, f.order, f.exp_comp_ack, f.ex.excl, f.allow_retry, fault, d);
 
-        if (f.allow_retry && p.retry) begin
+        if (plan.retry) begin
             chi_rsp_flit_t ra = rsp_to_rn(f, CHI_RSP_RETRY_ACK);
             chi_rsp_flit_t pg = rsp_to_rn(f, CHI_RSP_PCRD_GRANT);
             pg.txn_id = '0;          // a PCrdGrant is not tied to a transaction
             n_retries++;
-            m_lines.wait_turn(f.addr, ticket);   // keep the ticket order intact
             m_lines.unlock(f.addr);
             if (p.pcrd_first) begin
                 rn.t.rsp(pg);
@@ -210,63 +228,52 @@ class chi_test_home extends fw_component implements fw_runnable;
             end
             return;
         end
-        // Held until the request's effect is ordered at the SN: a write until
-        // the SN's Comp, a read until the SN has accepted it (ReadReceipt) or
-        // returned its data. Later same-line requests wait their turn.
-        m_lines.wait_turn(f.addr, ticket);
-        if (chi_is_read(f.opcode))        serve_read(f, p);
-        else if (chi_is_write(f.opcode))  serve_write(f, p);
+        if (chi_is_read(f.opcode))        serve_read(f, plan, fault);
+        else if (chi_is_write(f.opcode))  serve_write(f, plan, fault);
         else error($sformatf("unsupported request %s", f.opcode.name()));
     endtask
 
-    task serve_read(chi_req_flit_t f, chi_home_policy p);
+    task serve_read(chi_req_flit_t f, chi_hp_plan_t p, chi_resperr_e fault);
         chi_txnid_t    hid;
         chi_txn_inbox  ib = new();
         chi_rsp_flit_t s;
         logic [1:0]    ids[$];
-        chi_resperr_e  fault = fault_at(f.addr);
-        bit ordered = (f.order != CHI_ORDER_NONE);
-        // B9.1.3: no DMT once the interconnect has found an error.
-        bit dmt     = p.dmt && chi_ft_dmt_ok(f.order, f.exp_comp_ack) && fault == CHI_RESPERR_OK;
-        bit sep     = p.sep_rsp && chi_ft_sep_ok(f.order, f.exp_comp_ack);
 
         m_hids.alloc(hid);
         m_htx[hid] = ib;
         chi_data_ids(ids, f.addr, f.sz.s.size, cfg.data_w);
-        if (ordered) rn.t.rsp(rsp_to_rn(f, CHI_RSP_READ_RECEIPT));
+        if (p.receipt) rn.t.rsp(rsp_to_rn(f, CHI_RSP_READ_RECEIPT));
 
-        if (fault != CHI_RESPERR_OK) begin
+        if (p.local_err) begin
             // Answered here: the right number of packets, data not valid.
             foreach (ids[i]) begin
                 chi_dat_flit_t d = '0;
                 d.data_id  = ids[i];
-                d.resp_err = fault;
+                d.resp_err = chi_hp_rd_dat_err(p, fault, CHI_RESPERR_OK);
                 ib.push_dat(d);
             end
             m_lines.unlock(f.addr);
-        end else if (dmt) begin
-            // The SN answers the RN directly; a ReadReceipt from the SN tells
-            // the Home it will not be retried (Table B2.6).
-            chi_req_flit_t q = req_to_sn(f, CHI_REQ_READ_NO_SNP, hid);
+        end else if (p.dmt) begin
+            // The SN answers the RN directly, and with a ReadReceipt tells
+            // the Home it will not be retried.
+            chi_req_flit_t q = req_to_sn(f, p, hid);
             q.rnid.return_nid    = f.src_id;
             q.rtxn.return_txn_id = f.txn_id;
-            q.order              = CHI_ORDER_REQ_ACCEPTED;
             sn.t.req(q);
             wait_rsp(ib, s, '{CHI_RSP_READ_RECEIPT});
             m_lines.unlock(f.addr);
         end else begin
-            chi_req_flit_t q = req_to_sn(f, CHI_REQ_READ_NO_SNP, hid);
-            q.order = CHI_ORDER_NONE;
+            chi_req_flit_t q = req_to_sn(f, p, hid);
             sn.t.req(q);
             wait_dats(ib, ids.size());
             m_lines.unlock(f.addr);
         end
-        if (!dmt) begin
-            if (sep) begin
+        if (!p.dmt) begin
+            if (p.sep) begin
                 chi_rsp_flit_t rs = rsp_to_rn(f, CHI_RSP_RESP_SEP_DATA);
                 rs.db.dbid = hid;
                 rs.resp    = CHI_RESP_I;
-                rs.resp_err = (fault == CHI_RESPERR_NDERR) ? CHI_RESPERR_NDERR : CHI_RESPERR_OK;
+                rs.resp_err = chi_hp_rsd_err(fault);
                 rn.t.rsp(rs);
             end
             foreach (ib.dats[i]) begin
@@ -276,7 +283,7 @@ class chi_test_home extends fw_component implements fw_runnable;
                 d.txn_id        = f.txn_id;
                 d.hnid.home_nid = home_id;
                 d.dbid          = hid;
-                d.opcode        = sep ? CHI_DAT_DATA_SEP_RESP : CHI_DAT_COMP_DATA;
+                d.opcode        = chi_hp_rd_dat_op(p);
                 rn.t.dat(d);
             end
         end
@@ -286,37 +293,31 @@ class chi_test_home extends fw_component implements fw_runnable;
         m_hids.free(hid);
     endtask
 
-    task serve_write(chi_req_flit_t f, chi_home_policy p);
+    task serve_write(chi_req_flit_t f, chi_hp_plan_t p, chi_resperr_e fault);
         chi_txnid_t    hid;
         chi_txn_inbox  ib = new();
         chi_rsp_flit_t s, d0, c;
         logic [1:0]    ids[$];
         chi_req_flit_t q;
-        chi_resperr_e  fault = fault_at(f.addr);
-        chi_resperr_e  err   = fault;
-        bit            dwt   = p.dwt && chi_ft_dwt_ok(f.order, f.exp_comp_ack) && fault == CHI_RESPERR_OK;
-        bit            comb  = p.comb_wr && !dwt;
-        chi_req_opcode_e dn_op = chi_is_full_write(f.opcode) ? CHI_REQ_WRITE_NO_SNP_FULL
-                                                             : CHI_REQ_WRITE_NO_SNP_PTL;
+        bit            sn_comb = 1'b0;
+        chi_resperr_e  sn_dbid_err = CHI_RESPERR_OK, sn_comp_err = CHI_RESPERR_OK;
 
         m_hids.alloc(hid);
         m_htx[hid] = ib;
         chi_data_ids(ids, f.addr, f.sz.s.size, cfg.data_w);
 
-        if (dwt) begin
+        if (p.dwt) begin
             // B2.3.2.1 alt 1: the SN asks the RN for the data (DBIDResp to
             // ReturnNID/ReturnTxnID), the RN writes it to the SN, and the
             // SN's Comp comes here.
-            q = req_to_sn(f, dn_op, hid);
-            q.order                = CHI_ORDER_NONE;
-            q.sattr.do_dwt         = 1'b1;
+            q = req_to_sn(f, p, hid);
             q.rnid.return_nid      = f.src_id;
             q.rtxn.return_txn_id   = f.txn_id;
             sn.t.req(q);
             wait_rsp(ib, c, '{CHI_RSP_COMP});
             m_lines.unlock(f.addr);
             s = rsp_to_rn(f, CHI_RSP_COMP);
-            s.resp_err = c.resp_err;
+            s.resp_err = chi_hp_wr_comp_err(p, fault, 1'b0, CHI_RESPERR_OK, c.resp_err);
             rn.t.rsp(s);
             m_htx.delete(hid);
             m_hids.free(hid);
@@ -325,17 +326,16 @@ class chi_test_home extends fw_component implements fw_runnable;
 
         // Data request to the RN; the RN's data arrives with TxnID = hid. A
         // CompDBIDResp carries the Home's own error, if it has one.
-        s = rsp_to_rn(f, comb ? CHI_RSP_COMP_DBID_RESP : CHI_RSP_DBID_RESP);
+        s = rsp_to_rn(f, chi_hp_wr_dbid_op(p));
         s.db.dbid = hid;
-        if (comb) s.resp_err = fault;
+        s.resp_err = chi_hp_wr_dbid_err(p, fault);
         rn.t.rsp(s);
         wait_dats(ib, ids.size());
 
-        if (fault == CHI_RESPERR_OK) begin
+        if (!p.local_err) begin
             // Downstream: the same write as a WriteNoSnp to the SN. A cancel
             // from the RN goes on as a cancel.
-            q = req_to_sn(f, dn_op, hid);
-            q.order = CHI_ORDER_NONE;
+            q = req_to_sn(f, p, hid);
             sn.t.req(q);
             wait_rsp(ib, d0, '{CHI_RSP_DBID_RESP, CHI_RSP_COMP_DBID_RESP});
             foreach (ib.dats[i]) begin
@@ -345,17 +345,18 @@ class chi_test_home extends fw_component implements fw_runnable;
                 d.txn_id = d0.db.dbid;
                 sn.t.dat(d);
             end
-            err = d0.resp_err;
-            if (d0.opcode != CHI_RSP_COMP_DBID_RESP) begin
+            sn_comb     = (d0.opcode == CHI_RSP_COMP_DBID_RESP);
+            sn_dbid_err = d0.resp_err;
+            if (!sn_comb) begin
                 wait_rsp(ib, c, '{CHI_RSP_COMP});
-                err = chi_resperr_worst(err, c.resp_err);
+                sn_comp_err = c.resp_err;
             end
         end
         m_lines.unlock(f.addr);
 
-        if (!comb) begin
+        if (!p.comb) begin
             s = rsp_to_rn(f, CHI_RSP_COMP);
-            s.resp_err = err;
+            s.resp_err = chi_hp_wr_comp_err(p, fault, sn_comb, sn_dbid_err, sn_comp_err);
             rn.t.rsp(s);
         end
         // CompAck goes to the Home with TxnID = the DBID given (hid).

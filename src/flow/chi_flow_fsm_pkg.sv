@@ -31,6 +31,7 @@ package chi_flow_fsm_pkg;
         FF_R3_DAT_CLASS,        // data opcode not of this transaction's class
         FF_R3_SECOND_COMP,
         FF_R3_NOT_TO_SN,        // a Home sends a Subordinate a snoopable request
+        FF_R3_EXCL,             // Excl on a request that cannot be Exclusive
         FF_R4_RECEIPT_ORDER0,   // ReadReceipt for Order=0
         FF_R4_SECOND_RECEIPT,
         FF_R5_DATAID,           // read DataID not expected for the Size
@@ -66,6 +67,8 @@ package chi_flow_fsm_pkg;
         FF_R13_DWT_FORBIDDEN,
         FF_R13_NO_SHAPE,
         FF_R13_DMT_FORBIDDEN,
+        FF_R13_DMT_EXCL_PASS,   // an Exclusive read that passed used DMT
+        FF_R13_EXCL_SEP,        // an Exclusive read with separate responses
         FF_R13_SEP_FORBIDDEN,
         FF_R13_READ_MIXED,      // a read answered by CompData and separate responses
         FF_N_REASONS
@@ -139,6 +142,7 @@ package chi_flow_fsm_pkg;
         end
         if (!chi_ft_order_ok(r.opcode, r.order, r.from_home)) s.why[FF_R10_ORDER] = 1'b1;
         if (r.from_home && !chi_ft_to_sn_ok(r.opcode))         s.why[FF_R3_NOT_TO_SN] = 1'b1;
+        if (r.excl && !chi_ft_excl_ok(r.opcode))               s.why[FF_R3_EXCL] = 1'b1;
         // B2.7.3: a Home does not send a Subordinate CompAck.
         if (r.from_home && r.exp_comp_ack)                     s.why[FF_R7_HOME_ACK] = 1'b1;
         return s;
@@ -146,8 +150,8 @@ package chi_flow_fsm_pkg;
 
     // RespErr bookkeeping shared by every message (R11). `result`: the message
     // reports the outcome. B9.1.2's mixing rules apply among those only:
-    // DBIDResp must be OK (Table B9.7), so counting it would fail every
-    // exclusive write.
+    // DBIDResp and ReadReceipt must be OK (Tables B9.7, B9.2), so counting
+    // them would fail every exclusive write and every ordered exclusive read.
     function automatic chi_ff_state_t ff_resperr(chi_ff_state_t s, chi_resperr_e e, bit ok, bit result);
         if (!ok) s.why[FF_R11_NOT_PERMITTED] = 1'b1;
         if (e == CHI_RESPERR_EXOK && !s.r.excl) s.why[FF_R11_EXOK_NO_EXCL] = 1'b1;   // B6.3.1
@@ -202,7 +206,7 @@ package chi_flow_fsm_pkg;
             s.why[FF_R13_DWT_IGNORED] = 1'b1;
         if (op != CHI_RSP_RETRY_ACK)
             s = ff_resperr(s, m.resp_err, chi_ft_resperr_rsp_ok(s.r.opcode, op, m.resp_err),
-                           !(op inside {CHI_RSP_DBID_RESP, CHI_RSP_DBID_RESP_ORD}));
+                           !(op inside {CHI_RSP_DBID_RESP, CHI_RSP_DBID_RESP_ORD, CHI_RSP_READ_RECEIPT}));
         case (op)
             CHI_RSP_RETRY_ACK: begin
                 if (!s.r.allow_retry) s.why[FF_R8_RETRY_NOT_ALLOWED] = 1'b1;
@@ -321,6 +325,8 @@ package chi_flow_fsm_pkg;
         s.done = 1'b1;
         if (s.cls == CHI_FT_READ && s.n_nderr != 0 && s.n_nderr != s.n_dat) s.why[FF_R11_NDERR_PARTIAL] = 1'b1;
         if (s.sep_nderr && s.n_dsr_ok != 0) s.why[FF_R11_SEP_NDERR] = 1'b1;
+        // B6.3.1: an Exclusive read uses no separate responses, on any link.
+        if (s.cls == CHI_FT_READ && s.r.excl && (s.got_rsp_sep || s.got_dsr)) s.why[FF_R13_EXCL_SEP] = 1'b1;
         if (s.r.from_home) return s;
         // R13, and the shape for coverage: RN-side transactions only.
         s.shape = chi_ft_shape(s.cls, s.dmt, s.got_rsp_sep, s.dwt, s.comb);
@@ -330,6 +336,8 @@ package chi_flow_fsm_pkg;
         end
         if (s.dmt && !chi_ft_dmt_ok(s.r.order, s.r.exp_comp_ack))         s.why[FF_R13_DMT_FORBIDDEN] = 1'b1;
         if (s.got_rsp_sep && !chi_ft_sep_ok(s.r.order, s.r.exp_comp_ack)) s.why[FF_R13_SEP_FORBIDDEN] = 1'b1;
+        // B6.3.1: an Exclusive read that passes does not use DMT.
+        if (s.dmt && s.seen_exok) s.why[FF_R13_DMT_EXCL_PASS] = 1'b1;
         return s;
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */

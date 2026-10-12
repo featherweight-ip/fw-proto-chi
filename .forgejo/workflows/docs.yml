@@ -1,0 +1,151 @@
+# Docs build for featherweight-ip/fw-proto-chi on Forgejo Actions.
+#
+# THIS IS THE ONLY THING THAT PUBLISHES THESE DOCS. dvkit.org owns all
+# documentation for the estate: this repo's docs land at
+# dvkit.org/featherweight-ip/fw-proto-chi/. dvkit.org is a single Cloudflare
+# Pages project and a deploy replaces the WHOLE site, so there is exactly one
+# publisher for it, and it is not this job.
+#
+# The built HTML leaves as an ARTIFACT and nothing else. This job holds no
+# Cloudflare token and mounts nothing. Everything after the upload is
+# host-side: a successful run on `main` is fetched, auto-promoted and deployed
+# within about ten seconds. Other branches stay staged for review.
+#
+# Auto-promote means no human stands between a push to main and the live site,
+# so the sanity checks below stand in for that review. Keep them honest.
+#
+# There is no GitHub counterpart: a docs artifact uploaded from a GitHub
+# workflow is consumed by nothing, and .github/workflows/ci.yml does not build
+# docs.
+#
+# Constraints this file is shaped by (measured on this instance):
+#  1. No third-party actions: a bare `uses:` resolves against code.forgejo.org,
+#     so there is no actions/setup-python. `ubuntu-24.04` (act-24.04, Python
+#     3.12), as in ci.yml: `ubuntu-latest` is act-22.04 with Python 3.10.
+#  2. `python` unqualified does not exist there. Use python3.
+#  3. The docs parse fw-hdl's sources and resolve flow.yaml's dfm imports, so
+#     unlike a pure-Python doc set they need packages/. `ivpm update -d docs`
+#     fetches exactly that -- sources and Python packages, no EDA tools (see
+#     the `docs` dep-set in ivpm.yaml).
+#  4. The artifact name is the `docs-<org>-<repo>` convention docs-fetch matches
+#     on, and `path: .../**` makes the build directory the ZIP root --
+#     docs-fetch refuses an artifact with no index.html at the top level.
+#
+# Trial-run on 2026-10-12 in catthehacker/ubuntu:act-24.04 from a clean
+# `git archive`: -W clean, 67 HTML pages.
+
+name: Docs
+
+on:
+  - push
+  - pull_request
+  - workflow_dispatch
+
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for internal identifiers in tracked files
+        # This repo is published to git.dvkit.org, so anything committed here
+        # is public. The pathspec excludes the whole .forgejo/workflows
+        # directory: each workflow carries a copy of this pattern, and
+        # excluding only itself would match the other's.
+        run: |
+          pattern='perch-char\.ts\.net|\.ts\.net|a9550|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+'
+          if git grep -nIE "$pattern" -- . ':!.forgejo/workflows/' ; then
+            echo "::error::internal identifier found in a tracked file (see matches above)"
+            exit 1
+          fi
+          echo "OK: no internal identifiers in tracked files"
+
+      - name: Install Graphviz
+        # sphinx-systemverilog, sphinx-dv-flow and the pages' own diagrams
+        # draw with `dot`. Without it they warn, and -W makes that a failure.
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq graphviz
+          dot -V
+
+      - name: Fetch the docs dependencies
+        run: |
+          echo "python: $(python3 -V 2>&1)"
+          python3 -m venv /tmp/ivpm
+          /tmp/ivpm/bin/pip install -q --upgrade pip ivpm
+          /tmp/ivpm/bin/ivpm update -a -d docs
+          # fw-hdl's dfm plugin lives in a subdirectory, which ivpm does not
+          # install; without it flow.yaml's `project.dv` does not load.
+          # --no-deps: loading the flow needs only the entry point (fw.hdl.dfm_ext,
+          # which imports nothing), and the package's runtime deps for its
+          # SPL->RTL tasks (zuspec-synth, ...) are not on PyPI.
+          packages/python/bin/pip install -q --no-deps packages/fw-hdl/python
+          packages/python/bin/python -c "import sphinx, myst_parser, sphinx_systemverilog, sphinx_dv_flow; print('sphinx', sphinx.__version__)"
+
+      - name: Build HTML docs
+        # -W: a warning is an error. Most of what goes wrong in this doc set
+        # (a reference that resolves nothing, a source that no longer parses,
+        # a flow import that does not resolve) surfaces only as a warning.
+        run: |
+          packages/python/bin/sphinx-build -W -b html docs docs/_build/html
+
+      - name: Sanity-check the build
+        # Sphinx exits 0 on a build that produced almost nothing, and an empty
+        # doc set is worse than a failed one because it deploys.
+        run: |
+          html=docs/_build/html
+          test -s $html/index.html || { echo "::error::no index.html"; exit 1; }
+
+          n=$(find $html -name '*.html' | wc -l)
+          echo "generated pages: $n"
+          # A known-good build produced 67 pages on 2026-10-12. RAISE the floor
+          # as pages are added; a floor that never moves is decoration.
+          [ "$n" -ge 60 ] || { echo "::error::only $n pages; a known-good build produces 67"; exit 1; }
+
+          # Generated reference renders a heading even when it resolved
+          # nothing, so count rendered objects, not pages. Floors are about
+          # 80% of the 2026-10-12 counts.
+          objs() { grep -o 'class="sig sig-object' "$html/$1.html" | wc -l; }
+          need() {  # page, minimum number of rendered SV objects
+            c=$(objs "$1"); echo "$1: $c objects"
+            [ "$c" -ge "$2" ] || { echo "::error::$1 rendered $c objects (expected >= $2)"; exit 1; }
+          }
+          need reference/types 40
+          need reference/l1 95
+          need reference/l2 105
+          need reference/monitoring 55
+          need reference/flow 35
+          need reference/rtl 230
+          need reference/bridges 35
+
+          # docs/_ext/chi_docs.py: typedef definitions, and the design-section
+          # links (each must name an id that exists on the design page).
+          d=$(grep -c 'Definition' $html/reference/types.html)
+          echo "typedef definitions: $d"
+          [ "$d" -ge 25 ] || { echo "::error::only $d typedef definitions on reference/types"; exit 1; }
+          for a in $(grep -oh 'fw-proto-chi-design.html#[^"]*' $html/reference/*.html | sed 's/.*#//' | sort -u); do
+            grep -q "id=\"$a\"" $html/fw-proto-chi-design.html \
+              || { echo "::error::design link #$a has no target"; exit 1; }
+          done
+
+          # The instance tree (needs the elaborated design).
+          grep -q 'chi_link_tx_core' $html/guide/transactors.html \
+            || { echo "::error::instance tree missing from guide/transactors"; exit 1; }
+
+          # The dfm targets page (sphinx-dv-flow).
+          for t in fw.proto.chi.tests fw.proto.chi.smoke fw.proto.chi.fv fw.proto.chi.fv-tl \
+                   fw.proto.chi.tables-check fw.proto.chi.class fw.proto.chi.types; do
+            grep -q "$t" $html/build-targets.html \
+              || { echo "::error::task $t missing from build-targets.html"; exit 1; }
+          done
+          echo "OK: $n pages; reference, diagrams and targets rendered"
+
+      - name: Upload docs
+        # Consumed by the host-side poller: docs-fetch featherweight-ip/fw-proto-chi main
+        uses: forgejo/upload-artifact@v4
+        with:
+          name: docs-featherweight-ip-fw-proto-chi
+          path: docs/_build/html/**
+          if-no-files-found: error

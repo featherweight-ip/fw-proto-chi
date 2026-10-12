@@ -47,6 +47,11 @@ package chi_flow_tables_pkg;
         return op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL};
     endfunction
 
+    // Requests that may be Exclusive (B13.10.27).
+    function automatic bit chi_ft_excl_ok(chi_req_opcode_e op);
+        return op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL};
+    endfunction
+
     // Flow-shape choices, and when the request's fields forbid them
     // (B2.3.1.2, Table B2.6, B2.3.2.1).
     function automatic bit chi_ft_dmt_ok(chi_order_e ord, bit exp_comp_ack);

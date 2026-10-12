@@ -115,6 +115,13 @@ def gen(t):
     w("    endfunction")
     w("")
 
+    # ---- Excl
+    w("    // Requests that may be Exclusive (B13.10.27).")
+    w("    function automatic bit chi_ft_excl_ok(chi_req_opcode_e op);")
+    w("        return %s;" % inside("op", [req(r) for r in t["exclusive"]]))
+    w("    endfunction")
+    w("")
+
     # ---- choices
     w("    // Flow-shape choices, and when the request's fields forbid them")
     w("    // (B2.3.1.2, Table B2.6, B2.3.2.1).")

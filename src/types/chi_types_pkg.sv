@@ -495,6 +495,13 @@ package chi_types_pkg;
     function automatic bit chi_snp_is_lcrd(chi_snp_opcode_e op); return op == CHI_SNP_LCRD_RETURN; endfunction
     function automatic bit chi_dat_is_lcrd(chi_dat_opcode_e op); return op == CHI_DAT_LCRD_RETURN; endfunction
 
+    // Worst of two RespErr values for aggregation: NDERR > DERR > EXOK/OK (B9).
+    function automatic chi_resperr_e chi_resperr_worst(chi_resperr_e a, chi_resperr_e b);
+        if (a == CHI_RESPERR_NDERR || b == CHI_RESPERR_NDERR) return CHI_RESPERR_NDERR;
+        if (a == CHI_RESPERR_DERR  || b == CHI_RESPERR_DERR)  return CHI_RESPERR_DERR;
+        return (a == CHI_RESPERR_EXOK) ? a : b;
+    endfunction
+
     // ------------------------------------------------------------------
     // Link parameters (B16) and wire-format widths (B13.9). The cores and
     // transactor wrappers are parameterized by one chi_link_param_t; the

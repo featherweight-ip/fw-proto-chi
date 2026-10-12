@@ -50,3 +50,45 @@ package:
     - name: fw-wb-dma
       url: https://github.com/featherweight-ip/fw-wb-dma.git
       dep-set: default-dev
+    - name: sphinx-systemverilog
+      url: https://github.com/fvutils/sphinx-systemverilog.git
+      dep-set: default-dev
+    - name: sphinx-dv-flow
+      url: https://github.com/dv-flow/sphinx-dv-flow.git
+
+  # What the docs build needs, and nothing else: the CI docs job
+  # (.forgejo/workflows/docs.yml) runs `ivpm update -d docs`. No EDA tools.
+  # Every source dep carries `deps: skip` -- fetch it, do not walk its own
+  # (developer) manifest -- so this list is the complete statement of what
+  # `make -C docs html` needs:
+  #   fw-hdl           SystemVerilog the reference parses (fw_hdl_pkg,
+  #                    fw_std_pkg), and the dfm package flow.yaml imports
+  #   dv-flow-*        dfm itself and the packages flow.yaml imports, which
+  #                    the build-targets page (sphinx-dv-flow) resolves
+  #   zuspec-*         what fw-hdl's own flow fragments import
+  #   sphinx-*         the Sphinx extensions; the rest is from PyPI
+  # fw-hdl's dfm plugin (packages/fw-hdl/python) is not at the repo root, so
+  # ivpm does not install it; the docs job pip-installs it.
+  - name: docs
+    deps:
+    - { name: fw-hdl, url: https://github.com/featherweight-hdl/fw-hdl.git, deps: skip }
+    - { name: dv-flow-mgr, url: https://github.com/dv-flow/dv-flow-mgr.git, deps: skip }
+    - { name: dv-flow-libproject, url: https://github.com/dv-flow/dv-flow-libproject.git, deps: skip }
+    - { name: dv-flow-libhdlsim, url: https://github.com/dv-flow/dv-flow-libhdlsim.git, deps: skip }
+    - { name: dv-flow-libhdltest, url: https://github.com/dv-flow/dv-flow-libhdltest.git, deps: skip }
+    - { name: dv-flow-libformal, url: https://github.com/dv-flow/dv-flow-libformal.git, deps: skip }
+    - { name: dv-flow-libhdllint, url: https://github.com/dv-flow/dv-flow-libhdllint.git, deps: skip }
+    # fw-hdl's dfm package includes its tests/xls fragments, which import
+    # synth.xls (libsynth) and zuspec.xls (zuspec-be-xls); without them the
+    # build-targets page warns that those imports do not resolve.
+    - { name: dv-flow-libsynth, url: https://github.com/dv-flow/dv-flow-libsynth.git, deps: skip }
+    - { name: zuspec-ir-core, url: https://github.com/zuspec/zuspec-ir-core.git, deps: skip }
+    # Forgejo-only (not mirrored to GitHub): fetched from the public git.dvkit.org.
+    - { name: zuspec-be-xls, url: https://git.dvkit.org/zuspec/zuspec-be-xls.git, deps: skip }
+    - { name: sphinx-systemverilog, url: https://github.com/fvutils/sphinx-systemverilog.git, deps: skip }
+    - { name: sphinx-dv-flow, url: https://github.com/dv-flow/sphinx-dv-flow.git, deps: skip }
+    - { name: sphinx, src: pypi }
+    - { name: myst-parser, src: pypi }
+    - { name: furo, src: pypi }
+    - { name: sphinx-copybutton, src: pypi }
+    - { name: sphinx-design, src: pypi }

@@ -6,8 +6,8 @@
 //   * ReadNoSnp / ReadOnce: CompData, or RespSepData + DataSepResp, from the
 //     Home or (DMT) from the Subordinate; ReadReceipt when Order != 0;
 //     CompAck to HomeNID with TxnID = DBID when ExpCompAck.
-//   * WriteNoSnp{Full,Ptl} / WriteUnique{Full,Ptl}: DBIDResp / DBIDRespOrd
-//     + Comp, or CompDBIDResp; write data to the DBIDResp's SrcID with
+//   * WriteNoSnp{Full,Ptl} / WriteUnique{Full,Ptl}: DBIDResp (or DBIDRespOrd)
+//     plus Comp, or CompDBIDResp; write data to the DBIDResp's SrcID with
 //     TxnID = DBID (the Subordinate's under DWT), sent only after the DBID
 //     arrives and never waiting for Comp (B2.7). With ExpCompAck, CompAck
 //     to the DBID's giver right after the data (B2.3.2.1 alt 3b1).

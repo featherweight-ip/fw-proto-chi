@@ -1,0 +1,51 @@
+############################
+L1 — channels and links
+############################
+
+See :doc:`/guide/l1-channels` for how these fit together.
+
+Channel APIs
+============
+
+.. autosvclass:: fw_proto_chi_pkg::chi_rn_tx_if
+.. autosvclass:: fw_proto_chi_pkg::chi_rn_rx_if
+.. autosvclass:: fw_proto_chi_pkg::chi_sn_rx_if
+.. autosvclass:: fw_proto_chi_pkg::chi_sn_tx_if
+
+Link types
+----------
+
+.. autosvsummary::
+   :packages: fw_proto_chi_pkg
+   :kinds: typedef
+   :files: class/chi_l1_if.svh
+
+IMP macros
+==========
+
+.. autosvsummary::
+   :kinds: macro
+   :files: class/chi_proto_macros.svh
+   :exclude: INCLUDED_CHI_PROTO_MACROS_SVH, FW_CHI_XACT_IMP
+
+Link configuration and wire format
+==================================
+
+.. autosvclass:: fw_proto_chi_pkg::chi_link_cfg
+
+.. autosvclass:: fw_proto_chi_pkg::chi_wire
+
+Link control
+============
+
+.. autosvclass:: fw_proto_chi_pkg::chi_link_ctrl_if
+.. autosvclass:: fw_proto_chi_pkg::chi_link_ctrl_tlm
+
+Scripted endpoints
+==================
+
+.. autosvclass:: fw_proto_chi_pkg::chi_l1_rn_ep
+.. autosvclass:: fw_proto_chi_pkg::chi_l1_icn_rn_ep
+.. autosvclass:: fw_proto_chi_pkg::chi_l1_sn_ep
+.. autosvclass:: fw_proto_chi_pkg::chi_l1_icn_sn_ep
+.. autosvclass:: fw_proto_chi_pkg::chi_l1_inbox

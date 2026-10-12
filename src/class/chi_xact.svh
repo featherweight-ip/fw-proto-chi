@@ -137,13 +137,6 @@ function automatic void chi_poison_from_beat(ref logic [7:0] poison, input chi_d
     for (int unsigned i = 0; i < data_w / 64; i++) poison[c0 + i] = f.poison[i];
 endfunction
 
-// Worst of two RespErr values for aggregation: NDERR > DERR > EXOK/OK (B9).
-function automatic chi_resperr_e chi_resperr_worst(chi_resperr_e a, chi_resperr_e b);
-    if (a == CHI_RESPERR_NDERR || b == CHI_RESPERR_NDERR) return CHI_RESPERR_NDERR;
-    if (a == CHI_RESPERR_DERR  || b == CHI_RESPERR_DERR)  return CHI_RESPERR_DERR;
-    return (a == CHI_RESPERR_EXOK) ? a : b;
-endfunction
-
 // A transaction-ID pool: blocking allocate, free.
 class chi_id_pool;
     local int unsigned m_free[$];

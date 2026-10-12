@@ -301,14 +301,69 @@ module l2_checker_teeth_unit_test;
         `EXPECT_RULE("R5")
     `SVTEST_END
 
-    `SVTEST(r3_snoopable_to_subordinate)
-        req_hs(CHI_REQ_READ_ONCE, 1);                  // B1.6: an SN takes Non-snoopable only
-        `EXPECT_RULE("R3")
+    // Each request of the subset from a Home to an SN, against spec_to_sn_ok
+    // (B1.6: an SN takes Non-snoopable requests only).
+    `SVTEST(r3_to_subordinate_matrix)
+        chi_req_opcode_e ops[6] = '{CHI_REQ_READ_NO_SNP, CHI_REQ_READ_ONCE, CHI_REQ_WRITE_NO_SNP_FULL,
+                                    CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL};
+        int bad = 0;
+        foreach (ops[i]) begin
+            chk.reset();
+            req_hs(ops[i], 1);
+            if ((hits("R3") != 0) == spec_to_sn_ok(ops[i])) begin
+                $display("R3 to SN %s: flagged=%0d", ops[i].name(), hits("R3") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    // Each request of the subset with Excl=1, against spec_excl_ok (B13.10.27).
+    `SVTEST(r3_excl_matrix)
+        chi_req_opcode_e ops[6] = '{CHI_REQ_READ_NO_SNP, CHI_REQ_READ_ONCE, CHI_REQ_WRITE_NO_SNP_FULL,
+                                    CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL};
+        int bad = 0;
+        foreach (ops[i]) begin
+            chk.reset();
+            req(ops[i], 1, CHI_ORDER_NONE, 0, 1, 0, 1);
+            if ((hits("R3") != 0) == spec_excl_ok(ops[i])) begin
+                $display("R3 Excl %s: flagged=%0d", ops[i].name(), hits("R3") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    `SVTEST(r13_exclusive_read)
+        // B6.3.1: no separate responses for an Exclusive ReadNoSnp ...
+        req(CHI_REQ_READ_NO_SNP, 1, CHI_ORDER_NONE, 0, 1, 0, 1);
+        rsp(CHI_RSP_RESP_SEP_DATA, 1, 9);
+        dat(CHI_DAT_DATA_SEP_RESP, 1, 0);
+        dat(CHI_DAT_DATA_SEP_RESP, 1, 2);
+        `EXPECT_RULE("R13")
         chk.reset();
-        req_hs(CHI_REQ_WRITE_UNIQUE_PTL, 2);
-        `EXPECT_RULE("R3")
+        // ... and no DMT if it passes; DMT for one that fails is permitted.
+        req(CHI_REQ_READ_NO_SNP, 2, CHI_ORDER_NONE, 0, 1, 0, 1);
+        dat(CHI_DAT_COMP_DATA, 2, 0, CHI_DIR_DOWN, RN, SN, 9, 0, CHI_RESPERR_EXOK);
+        dat(CHI_DAT_COMP_DATA, 2, 2, CHI_DIR_DOWN, RN, SN, 9, 0, CHI_RESPERR_EXOK);
+        `EXPECT_RULE("R13")
         chk.reset();
-        req_hs(CHI_REQ_WRITE_NO_SNP_PTL, 3);
+        req(CHI_REQ_READ_NO_SNP, 3, CHI_ORDER_NONE, 0, 1, 0, 1);
+        dat(CHI_DAT_COMP_DATA, 3, 0, CHI_DIR_DOWN, RN, SN, 9);
+        dat(CHI_DAT_COMP_DATA, 3, 2, CHI_DIR_DOWN, RN, SN, 9);
+        `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
+        chk.reset();
+        req(CHI_REQ_READ_NO_SNP, 4, CHI_ORDER_NONE, 0, 1, 0, 1);
+        dat(CHI_DAT_COMP_DATA, 4, 0, CHI_DIR_DOWN, RN, HN, 9, 0, CHI_RESPERR_EXOK);
+        dat(CHI_DAT_COMP_DATA, 4, 2, CHI_DIR_DOWN, RN, HN, 9, 0, CHI_RESPERR_EXOK);
+        `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
+        chk.reset();
+        // An ordered one that passes: the ReadReceipt's OK is not a result
+        // (Table B9.2), so it does not mix with the EXOK (B9.1.2).
+        req(CHI_REQ_READ_NO_SNP, 5, CHI_ORDER_REQ, 0, 1, 0, 1);
+        rsp(CHI_RSP_READ_RECEIPT, 5);
+        dat(CHI_DAT_COMP_DATA, 5, 0, CHI_DIR_DOWN, RN, HN, 9, 0, CHI_RESPERR_EXOK);
+        dat(CHI_DAT_COMP_DATA, 5, 2, CHI_DIR_DOWN, RN, HN, 9, 0, CHI_RESPERR_EXOK);
         `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
     `SVTEST_END
 

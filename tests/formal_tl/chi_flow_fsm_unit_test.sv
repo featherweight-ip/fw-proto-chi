@@ -61,6 +61,9 @@ module chi_flow_fsm_unit_test;
         bit retry_late;     // RetryAck after an acceptance response
         bit rsd_twice;      // a second RespSepData
         bit resperr_bad;    // a RespErr the oracle forbids for the message
+        bit foreign;        // a message the oracle says this class cannot carry
+        bit [31:0] rsps;    // the RSP opcodes seen
+        bit [15:0] dats;    // the DAT opcodes seen
     } obs_t;
 
     // Observe message m of request r, given what was seen before.
@@ -111,6 +114,10 @@ module chi_flow_fsm_unit_test;
             endcase
         end
         if (m.resp_err == CHI_RESPERR_EXOK) o.exok = 1;
+        if (m.is_dat ? !spec_dat_in_class(read, m.dat_op) : !spec_rsp_in_class(read, m.rsp_op))
+            o.foreign = 1;
+        if (m.is_dat) o.dats[m.dat_op] = 1'b1;
+        else          o.rsps[m.rsp_op] = 1'b1;
         o.any = 1;
         return o;
     endfunction
@@ -173,6 +180,7 @@ module chi_flow_fsm_unit_test;
             end
             `FAIL_UNLESS_EQUAL(chi_ft_dwt_ok(ord, ack), spec_dwt_ok(ack))
             `FAIL_UNLESS_EQUAL(chi_ft_to_sn_ok(op), spec_to_sn_ok(op))
+            `FAIL_UNLESS_EQUAL(chi_ft_excl_ok(op), spec_excl_ok(op))
             if (spec_is_read(op)) begin
                 `FAIL_UNLESS_EQUAL(chi_ft_resperr_dat_ok(op, CHI_DAT_COMP_DATA, e), spec_resperr_ok(op, M_COMP_DATA, e))
                 `FAIL_UNLESS_EQUAL(chi_ft_resperr_dat_ok(op, CHI_DAT_DATA_SEP_RESP, e), spec_resperr_ok(op, M_DSR, e))
@@ -227,6 +235,18 @@ module chi_flow_fsm_unit_test;
         end
     `SVTEST_END
 
+    // An Exclusive read uses no separate responses, and no DMT if it passes
+    // (B6.3.1).
+    `SVTEST(accepted_exclusive_read_shape)
+        `FF_VARS
+        repeat (`FW_SAMPLES) begin
+            `FF_RUN
+            `FAIL_IF(clean && s.done && spec_is_read(r.opcode) && r.excl && !spec_excl_sep_ok(r.excl) &&
+                     (o.rsd || o.dsr))
+            `FAIL_IF(clean && s.done && !r.from_home && o.dmt && o.exok)
+        end
+    `SVTEST_END
+
     // RespErr: every accepted message carries a value the oracle permits, and
     // EXOK only for an exclusive (B9, B6.3.1).
     `SVTEST(accepted_resperr_is_permitted)
@@ -235,6 +255,15 @@ module chi_flow_fsm_unit_test;
             `FF_RUN
             `FAIL_IF(clean && o.resperr_bad)
             `FAIL_IF(clean && o.exok && !r.excl)
+        end
+    `SVTEST_END
+
+    // Excl only on a request that may be Exclusive (B13.10.27).
+    `SVTEST(accepted_excl_is_permitted)
+        `FF_VARS
+        repeat (`FW_SAMPLES) begin
+            `FF_RUN
+            `FAIL_IF(clean && r.excl && !spec_excl_ok(r.opcode))
         end
     `SVTEST_END
 
@@ -265,6 +294,16 @@ module chi_flow_fsm_unit_test;
         repeat (`FW_SAMPLES) begin
             `FF_RUN
             `FAIL_IF(clean && o.retry_late)
+        end
+    `SVTEST_END
+
+    // Every accepted message is one the transaction's class may carry
+    // (B2.3.1.2, B2.3.2.1, B2.10).
+    `SVTEST(accepted_messages_are_of_the_class)
+        `FF_VARS
+        repeat (`FW_SAMPLES) begin
+            `FF_RUN
+            `FAIL_IF(clean && o.foreign)
         end
     `SVTEST_END
 
@@ -321,6 +360,40 @@ module chi_flow_fsm_unit_test;
     `FF_COVER(home_write,       clean && s.done && r.from_home && spec_is_write(r.opcode))
     `FF_COVER(retried,          clean && s.retried)
     `FF_COVER(write_cancelled,  clean && s.done && s.n_cancel != 0)
+    // An exclusive that passes, with a ReadReceipt (which carries OK).
+    `FF_COVER(rd_excl_pass_ordered, clean && s.done && !r.from_home && spec_is_read(r.opcode) &&
+                                r.excl && o.exok && o.receipt)
+    `FF_COVER(wr_excl_pass,     clean && s.done && !r.from_home && spec_is_write(r.opcode) && o.exok)
+
+    // Every request, and every message a class carries in the tables, in a
+    // clean transaction: what the automaton accepts is not narrower than the
+    // subset (a cell dropped from the tables makes one of these unreachable).
+    `define FF_COVER_REQ(name, op) \
+        `FF_COVER(req_``name, clean && s.done && !r.from_home && r.opcode == op)
+    `define FF_COVER_RSP(name, read, op) \
+        `FF_COVER(name, clean && (s.done || s.retried) && spec_is_read(r.opcode) == read && o.rsps[op])
+    `define FF_COVER_DAT(name, read, op) \
+        `FF_COVER(name, clean && s.done && spec_is_read(r.opcode) == read && o.dats[op])
+    `FF_COVER_REQ(read_no_snp,       CHI_REQ_READ_NO_SNP)
+    `FF_COVER_REQ(read_once,         CHI_REQ_READ_ONCE)
+    `FF_COVER_REQ(write_no_snp_full, CHI_REQ_WRITE_NO_SNP_FULL)
+    `FF_COVER_REQ(write_no_snp_ptl,  CHI_REQ_WRITE_NO_SNP_PTL)
+    `FF_COVER_REQ(write_unique_full, CHI_REQ_WRITE_UNIQUE_FULL)
+    `FF_COVER_REQ(write_unique_ptl,  CHI_REQ_WRITE_UNIQUE_PTL)
+    `FF_COVER_RSP(rd_read_receipt,   1, CHI_RSP_READ_RECEIPT)
+    `FF_COVER_RSP(rd_resp_sep_data,  1, CHI_RSP_RESP_SEP_DATA)
+    `FF_COVER_RSP(rd_retry_ack,      1, CHI_RSP_RETRY_ACK)
+    `FF_COVER_RSP(rd_comp_ack,       1, CHI_RSP_COMP_ACK)
+    `FF_COVER_DAT(rd_comp_data,      1, CHI_DAT_COMP_DATA)
+    `FF_COVER_DAT(rd_data_sep_resp,  1, CHI_DAT_DATA_SEP_RESP)
+    `FF_COVER_RSP(wr_dbid_resp,      0, CHI_RSP_DBID_RESP)
+    `FF_COVER_RSP(wr_dbid_resp_ord,  0, CHI_RSP_DBID_RESP_ORD)
+    `FF_COVER_RSP(wr_comp_dbid_resp, 0, CHI_RSP_COMP_DBID_RESP)
+    `FF_COVER_RSP(wr_comp,           0, CHI_RSP_COMP)
+    `FF_COVER_RSP(wr_retry_ack,      0, CHI_RSP_RETRY_ACK)
+    `FF_COVER_RSP(wr_comp_ack,       0, CHI_RSP_COMP_ACK)
+    `FF_COVER_DAT(wr_ncb_data,       0, CHI_DAT_NON_COPY_BACK_WRITE_DATA)
+    `FF_COVER_DAT(wr_data_cancel,    0, CHI_DAT_WRITE_DATA_CANCEL)
 `endif
 
     `SVUNIT_TESTS_END

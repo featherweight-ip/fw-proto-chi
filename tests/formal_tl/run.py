@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Prove the transaction-level properties of the flow automaton (design §9 F4).
+"""Prove the transaction-level properties of the flow automaton and of the
+test Home's choices (design §9 F4).
 
 Runs fw-hdl's formal SVUnit prover (python -m fw.hdl.formal) on
-chi_flow_fsm_unit_test.sv and reads its results:
+chi_flow_fsm_unit_test.sv and chi_home_plan_unit_test.sv and reads its
+results:
 
   property (any other test)   proven = pass; counterexample = FAIL
   cover_<goal>                counterexample = reached (the witness is
@@ -29,7 +31,8 @@ sys.path.insert(0, HERE)
 import show_cex  # noqa: E402
 
 SVUNIT = os.path.join(ROOT, "packages", "svunit", "svunit_base")
-TEST = os.path.join(HERE, "chi_flow_fsm_unit_test.sv")
+TESTS = [os.path.join(HERE, "chi_flow_fsm_unit_test.sv"),
+         os.path.join(HERE, "chi_home_plan_unit_test.sv")]
 
 
 def sources(tables):
@@ -38,16 +41,25 @@ def sources(tables):
             os.path.join(ROOT, "src", "types", "chi_types_pkg.sv"),
             tables or os.path.join(ROOT, "src", "gen", "chi_flow_tables_pkg.sv"),
             os.path.join(ROOT, "src", "flow", "chi_flow_fsm_pkg.sv"),
+            os.path.join(ROOT, "src", "flow", "chi_home_plan_pkg.sv"),
             os.path.join(ROOT, "tests", "oracle", "chi_spec_oracle_pkg.sv")]
 
 
 def test_names():
-    """Every test of the file: `SVTEST(x) and `FF_COVER(x, ...) (cover_x)."""
+    """Every test of the files: `SVTEST(x) and the cover macros' cover_*."""
     out = []
-    for line in open(TEST):
-        for mac, pre in (("`SVTEST(", ""), ("`FF_COVER(", "cover_")):
-            if mac in line and "``" not in line:
-                out.append(pre + line.split(mac)[1].split(")")[0].split(",")[0].strip())
+    for test in TESTS:
+        in_define = False
+        for line in open(test):
+            body = in_define or "`define" in line      # not a use: a macro's text
+            in_define = body and line.rstrip().endswith("\\")
+            if body:
+                continue
+            for mac, pre in (("`SVTEST(", ""), ("`FF_COVER(", "cover_"), ("`HP_COVER(", "cover_home_"),
+                             ("`FF_COVER_REQ(", "cover_req_"), ("`FF_COVER_RSP(", "cover_"),
+                             ("`FF_COVER_DAT(", "cover_")):
+                if mac in line:
+                    out.append(pre + line.split(mac)[1].split(")")[0].split(",")[0].strip())
     return out
 
 
@@ -69,7 +81,7 @@ def main():
             os.remove(os.path.join(a.workdir, f))
     cmd = [sys.executable, "-m", "fw.hdl.formal", *sources(a.tables),
            "-I", SVUNIT, "-I", os.path.join(SVUNIT, "junit-xml"),
-           "--tests", TEST, "--solver", a.solver, "--timeout", str(a.timeout),
+           *[x for t in TESTS for x in ("--tests", t)], "--solver", a.solver, "--timeout", str(a.timeout),
            "-o", a.workdir]
     for n in test_names():
         if any(p in n for p in a.pattern):

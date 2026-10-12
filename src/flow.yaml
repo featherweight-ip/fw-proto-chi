@@ -21,16 +21,16 @@ fragment:
       base: gen
       include: [chi_flow_tables_pkg.sv]
 
-  # The per-transaction flow automaton (design §9 F4): pure functions over
-  # the tables, used by chi_flow_check and proven in tests/formal_tl.
-  # Synthesizable, fw-hdl-free.
+  # The per-transaction flow automaton (design §9 F4) and the test Home's
+  # choices: pure functions over the tables, used by chi_flow_check and
+  # chi_test_home and proven in tests/formal_tl. Synthesizable, fw-hdl-free.
   - export: flow-fsm
     uses: std.FileSet
     needs: [flow-tables]
     with:
       type: systemVerilogSource
       base: flow
-      include: [chi_flow_fsm_pkg.sv]
+      include: [chi_flow_fsm_pkg.sv, chi_home_plan_pkg.sv]
 
   # The class layer: L1 APIs, link types, IMP macros, link config, scripted
   # endpoints, wire packing. Built on fw-hdl and the staged sockets.

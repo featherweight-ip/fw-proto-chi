@@ -17,7 +17,8 @@
 //   R1  a requester never has two outstanding requests with one TxnID
 //   R2  every response/data message belongs to an outstanding transaction
 //   R3  response and data opcodes are legal for the request (table); a
-//       Home sends a Subordinate only Non-snoopable requests (table; B1.6)
+//       Home sends a Subordinate only Non-snoopable requests (table; B1.6);
+//       Excl only on a request that may be Exclusive (table; B13.10.27)
 //   R4  ReadReceipt only for a request with Order != 0, at most once
 //   R5  read data: exactly the expected packets (DataIDs for Size and
 //       Data_Width, B2.9.4), no duplicates, one Resp, one RespSepData; an
@@ -43,7 +44,9 @@
 //       Device memory, with BE all 0, and for the whole message
 //   R13 the flow shape is permitted for the request (DMT, DWT, separate
 //       responses; table); a read takes one shape, CompData or separate
-//       responses (B2.3.1.2); under DoDWT the DBIDResp goes to ReturnNID
+//       responses (B2.3.1.2); under DoDWT the DBIDResp goes to ReturnNID;
+//       an Exclusive read uses no separate responses, and no DMT if it
+//       passes (B6.3.1)
 // A violation is counted and printed; tests read n_errors. Every completed
 // RN-side transaction is classified into a flow shape (coverage).
 class chi_flow_check extends fw_component implements chi_mon_if;
@@ -104,7 +107,7 @@ class chi_flow_check extends fw_component implements chi_mon_if;
         case (w)
             FF_R2_AFTER_END: return "R2";
             FF_R3_REQ_OPCODE, FF_R3_RSP_CLASS, FF_R3_DAT_CLASS, FF_R3_SECOND_COMP,
-            FF_R3_NOT_TO_SN: return "R3";
+            FF_R3_NOT_TO_SN, FF_R3_EXCL: return "R3";
             FF_R4_RECEIPT_ORDER0, FF_R4_SECOND_RECEIPT: return "R4";
             FF_R5_DATAID, FF_R5_DATAID_TWICE, FF_R5_RESP_DIFFERS, FF_R5_SECOND_RSP_SEP: return "R5";
             FF_R6_SECOND_DBID, FF_R6_NO_DBID, FF_R6_DATAID, FF_R6_DATAID_TWICE: return "R6";
@@ -114,7 +117,7 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             FF_R12_BE_OUTSIDE, FF_R12_BE_NOT_FULL, FF_R12_CANCEL_NOT_PERMITTED,
             FF_R12_CANCEL_DEVICE, FF_R12_CANCEL_BE, FF_R12_CANCEL_MIXED: return "R12";
             FF_R13_DWT_ROUTE, FF_R13_DWT_IGNORED, FF_R13_DWT_FORBIDDEN,
-            FF_R13_NO_SHAPE, FF_R13_DMT_FORBIDDEN, FF_R13_SEP_FORBIDDEN,
+            FF_R13_NO_SHAPE, FF_R13_DMT_FORBIDDEN, FF_R13_DMT_EXCL_PASS, FF_R13_EXCL_SEP, FF_R13_SEP_FORBIDDEN,
             FF_R13_READ_MIXED: return "R13";
             default: return "R11";
         endcase

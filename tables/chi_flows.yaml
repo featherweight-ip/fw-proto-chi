@@ -39,6 +39,9 @@ order:
 #   sep  RespSepData + DataSepResp (B2.3.1.2 alt 2 and 4)
 #   dwt  write data straight to the Subordinate (B2.3.2.1 alt 1; that
 #        alternative has no CompAck)
+# B6.3.1's rules for Exclusive reads (no separate responses; no DMT when it
+# passes) hold on every link and depend on the outcome, so they are fixed in
+# the checker.
 choices:
   dmt:
     forbid:
@@ -106,3 +109,7 @@ write_data:
 # A Subordinate processes Non-snoopable requests (B1.6, SN-F and SN-I; C3.2),
 # so these are the requests of the subset a Home may send to it.
 to_subordinate: [READ_NO_SNP, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]
+
+# ---- Excl -------------------------------------------------------------------
+# B13.10.27: the requests of the subset that may be Exclusive.
+exclusive: [READ_NO_SNP, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]

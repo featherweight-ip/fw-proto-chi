@@ -91,6 +91,7 @@ def _lists(t):
         for m in msgs:
             yield ("resperr", rq, m), RESPERRS
     yield ("to_subordinate",), sorted(set(writes + cls["read"]["requests"]) - set(t["to_subordinate"]))
+    yield ("exclusive",), sorted(set(writes + cls["read"]["requests"]) - set(t["exclusive"]))
     yield ("write_data", "full_be"), writes
     yield ("write_data", "cancel", "from_requester"), writes
     yield ("write_data", "cancel", "from_home"), writes
@@ -179,12 +180,15 @@ def main():
         print("%d mutants" % len(ms))
         return 0
 
-    orig = open(g.OUT).read()
+    # The unmutated package, from the tables (not the checked-in file, which
+    # a concurrent simulation run may be mutating).
+    orig = g.gen(g.load())
     work = tempfile.mkdtemp(prefix="table_teeth_") if a.formal else None
 
     def restore(*_):
-        with open(g.OUT, "w") as f:
-            f.write(orig)
+        if not a.formal:      # --formal never writes the checked-in package
+            with open(g.OUT, "w") as f:
+                f.write(orig)
         if _:
             sys.exit(130)
     signal.signal(signal.SIGINT, restore)

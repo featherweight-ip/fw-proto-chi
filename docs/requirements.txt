@@ -1,0 +1,19 @@
+# The docs build's Python packages, for reference. The build itself gets them
+# (and the sources it parses) from ivpm:
+#
+#   ivpm update -d docs
+#   packages/python/bin/pip install --no-deps -e packages/fw-hdl/python
+#   make -C docs html SPHINXBUILD=../packages/python/bin/sphinx-build
+#
+# ivpm.yaml's `docs` dep-set is the source of truth; keep this in step.
+# Graphviz (`dot`) must also be on PATH for the diagrams.
+sphinx>=7.2
+myst-parser
+furo
+sphinx-copybutton
+sphinx-design
+# docs/sphinx-systemverilog-features.md records 0.6.1's defects and the
+# workarounds in docs/_ext/chi_docs.py; take a new minor version deliberately.
+sphinx-systemverilog @ git+https://github.com/fvutils/sphinx-systemverilog.git
+sphinx-dv-flow @ git+https://github.com/dv-flow/sphinx-dv-flow.git
+dv-flow-mgr @ git+https://github.com/dv-flow/dv-flow-mgr.git
