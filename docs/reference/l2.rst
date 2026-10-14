@@ -57,6 +57,7 @@ Completers
 .. autosvclass:: fw_proto_chi_pkg::chi_sn_adapter
 .. autosvclass:: fw_proto_chi_pkg::chi_completer_policy
 
+.. autosvclass:: fw_proto_chi_pkg::chi_home_core
 .. autosvclass:: fw_proto_chi_pkg::chi_test_home
 .. autosvclass:: fw_proto_chi_pkg::chi_home_policy
 

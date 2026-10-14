@@ -137,20 +137,71 @@ function automatic void chi_poison_from_beat(ref logic [7:0] poison, input chi_d
     for (int unsigned i = 0; i < data_w / 64; i++) poison[c0 + i] = f.poison[i];
 endfunction
 
-// A transaction-ID pool: blocking allocate, free.
+// A transaction-ID pool: blocking allocate, free. Deterministic whatever the
+// order in which processes call it within one time step (design §3.2 of
+// fw-ic-chi, which runs these L2 classes as design components):
+//   * alloc() hands out the LOWEST free ID, so which ID a transaction gets
+//     never depends on the order in which earlier ones were freed;
+//   * an ID freed at time t is free only AFTER t, so an allocation and a
+//     release in the same time step -- a new request and the last message of
+//     an old one, arriving on two channels at once -- give the same result in
+//     either order.
 class chi_id_pool;
-    local int unsigned m_free[$];
+    local int unsigned m_free[$];          // ascending
+    local int unsigned m_pend[$];          // freed in the current time step...
+    local realtime     m_pend_t;           // ...which is this one
+    local int unsigned m_n_ev;             // bumps on every free
+
     function new(int unsigned n, int unsigned first = 0);
         for (int unsigned i = 0; i < n; i++) m_free.push_back(first + i);
     endfunction
+
+    local function void insert_free(int unsigned id);
+        int unsigned i = 0;
+        while (i < m_free.size() && m_free[i] < id) i++;
+        m_free.insert(i, id);
+    endfunction
+
+    // IDs freed in an earlier time step join the free list.
+    local function void settle();
+        if (m_pend.size() == 0 || m_pend_t == $realtime) return;
+        foreach (m_pend[i]) insert_free(m_pend[i]);
+        m_pend.delete();
+    endfunction
+
     task alloc(output chi_txnid_t id);
-        wait (m_free.size() != 0);
+        settle();
+        while (m_free.size() == 0) begin
+            if (m_pend.size() != 0) begin
+                // Only IDs freed this time step: they are free from the next
+                // one. (Rare: the pool is empty.)
+                #1;
+            end else begin
+                int unsigned n = m_n_ev;
+                wait (m_n_ev != n);
+            end
+            settle();
+        end
         id = chi_txnid_t'(m_free.pop_front());
     endtask
-    function void free(chi_txnid_t id);
-        m_free.push_back(int'(id));
+
+    // An ID now if one is free (1), else nothing (0); never blocks.
+    function bit try_alloc(output chi_txnid_t id);
+        settle();
+        id = '0;
+        if (m_free.size() == 0) return 0;
+        id = chi_txnid_t'(m_free.pop_front());
+        return 1;
     endfunction
-    function int unsigned n_free(); return m_free.size(); endfunction
+
+    function void free(chi_txnid_t id);
+        settle();
+        m_pend.push_back(int'(id));
+        m_pend_t = $realtime;
+        m_n_ev++;
+    endfunction
+
+    function int unsigned n_free(); settle(); return m_free.size() + m_pend.size(); endfunction
 endclass
 
 // Per-line hazard ordering for a completer (a Home or an SN): requests to the

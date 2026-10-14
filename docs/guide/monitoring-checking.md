@@ -51,7 +51,7 @@ rules from IHI0050H:
 
 | Rule | Checks |
 |---|---|
-| R1 | a requester never has two outstanding requests with one TxnID |
+| R1 | a requester never has two outstanding requests with one TxnID; a Home may reuse the TxnID of a DMT ReadNoSnp to a Subordinate once the ReadReceipt is in (B2.4.2, Table B2.6) |
 | R2 | every response and data message belongs to an outstanding transaction |
 | R3 | response and data opcodes are legal for the request; a Home sends a Subordinate only Non-snoopable requests (B1.6); Excl only where permitted (B13.10.27) |
 | R4 | ReadReceipt only when Order ≠ 0, at most once |

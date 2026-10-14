@@ -14,7 +14,11 @@
 // to, TxnID reuse (R1), P-credits (R8), quiescence (R9), and reporting.
 //
 // Rules (IHI0050H):
-//   R1  a requester never has two outstanding requests with one TxnID
+//   R1  a requester never has two outstanding requests with one TxnID;
+//       except that a Home may reuse the TxnID of a DMT ReadNoSnp to a
+//       Subordinate once it has the ReadReceipt (B2.4.2, Table B2.6): the
+//       Subordinate's data still goes to the requester, matched by
+//       (ReturnNID, ReturnTxnID)
 //   R2  every response/data message belongs to an outstanding transaction
 //   R3  response and data opcodes are legal for the request (table); a
 //       Home sends a Subordinate only Non-snoopable requests (table; B1.6);
@@ -81,6 +85,7 @@ class chi_flow_check extends fw_component implements chi_mon_if;
     local int      m_pcrd[string];          // (link, requester, type) -> granted, unused
     local bit      m_retried[string];       // (link, requester, TxnID) was retried
     local bit      m_was_retried[string];   // key -> its request had been retried
+    local int unsigned m_n_retired;         // DMT reads moved off their TxnID (R1)
 
     function new(string name, fw_component parent, chi_link_cfg cfg = null);
         super.new(name, parent);
@@ -156,6 +161,7 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             err("R3", m, "request opcode outside the checked subset");
             return;
         end
+        if (m_txn.exists(key) && released_by_receipt(m_txn[key])) retire(key);
         if (m_txn.exists(key)) begin
             err("R1", m, "TxnID already outstanding for this requester");
             return;
@@ -198,6 +204,29 @@ class chi_flow_check extends fw_component implements chi_mon_if;
         if (t.ff.cls == CHI_FT_READ) m_by_data[k3(m.link, t.data_tgt, t.data_txn)] = key;
         if (t.ff.cls == CHI_FT_WRITE && r.sattr.do_dwt)
             m_by_dwt[k3(m.link, r.rnid.return_nid, r.rtxn.return_txn_id)] = key;
+    endfunction
+
+    // A Home's DMT read to a Subordinate whose ReadReceipt has arrived: the
+    // Home may reuse its TxnID (B2.4.2: all responses that deallocate the
+    // request -- here the ReadReceipt, Table B2.6 -- are in), while the data
+    // is still on its way to the requester.
+    local function bit released_by_receipt(txn_t t);
+        return t.ff.r.from_home && t.ff.cls == CHI_FT_READ && t.ff.got_receipt &&
+               t.data_tgt != t.req.src_id;
+    endfunction
+
+    // Move transaction `key` off its TxnID: it lives on under a key of its
+    // own, still found by its data target.
+    local function void retire(string key);
+        string nk = $sformatf("%s#%0d", key, m_n_retired++);
+        m_txn[nk] = m_txn[key];
+        if (m_was_retried.exists(key)) m_was_retried[nk] = m_was_retried[key];
+        foreach (m_by_data[k]) if (m_by_data[k] == key) m_by_data[k] = nk;
+        foreach (m_by_dbid[k]) if (m_by_dbid[k] == key) m_by_dbid[k] = nk;
+        foreach (m_by_ack[k])  if (m_by_ack[k] == key)  m_by_ack[k] = nk;
+        foreach (m_by_dwt[k])  if (m_by_dwt[k] == key)  m_by_dwt[k] = nk;
+        m_txn.delete(key);
+        m_was_retried.delete(key);
     endfunction
 
     // The automaton's view of a message of transaction t.

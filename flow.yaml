@@ -7,8 +7,12 @@ package:
   # `tests-info`, `--sim`, `--build` -- with this file filling its slots.
   uses: project.dv
 
-  # IVPM-generated map: resolves imports by name under packages/.
-  package-map: packages/dv-flow-package-map.yaml
+  # IVPM-generated map: resolves imports by name under packages/. Named
+  # through $IVPM_PACKAGES rather than a path relative to this file, so the
+  # same line works at the root (the kit's own packages/) and when the kit is
+  # a dependency of another project (that project's packages/, where there is
+  # no packages/ beside this file).
+  package-map: "${{ env.IVPM_PACKAGES }}/dv-flow-package-map.yaml"
 
   imports:
   - project.dv

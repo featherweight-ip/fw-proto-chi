@@ -81,9 +81,16 @@ the socket `chi`.
   after the DBID arrives and never waiting for Comp (IHI0050H B2.7).
 - **Retry**: a RetryAck takes the transaction off the link until a PCrdGrant
   of the matching PCrdType is banked (it may already have arrived). The
-  request is then re-sent with AllowRetry = 0 and that PCrdType.
+  request is then re-sent with AllowRetry = 0 and that PCrdType. Each grant
+  serves exactly one retried request (B2.10). When several wait for one
+  type, the adapter chooses, deterministically: a grant, or a request that
+  starts waiting, at time t takes part only in choices made after t, and
+  the waiting requests with the lowest TxnIDs get the credits there are.
 - **Refusals**: it refuses Order values the flow tables forbid for the
   request, instead of sending them.
+- **Target**: every request goes to `home_id`, unless a subclass overrides
+  `tgt_of(addr)`, the requester's system address map (IHI0050H B1.4), as a
+  system with several Home slices does.
 
 Inbound flits are queued per transaction by TxnID and never block the link.
 Anything that matches no transaction is counted in `n_errors`.
@@ -127,6 +134,13 @@ gives the requester a flow the automaton accepts.
 | `pol.retry_pct` | probability (%) of RetryAck when AllowRetry is set (default 0) |
 | `pol.comb_pct` | probability of CompDBIDResp for writes (default 50) |
 | `pol.dwt_pct` | probability of DWT where permitted (default 33) |
+
+The Home's behaviour itself -- per-line serialization, the plan, carrying it
+out, faults, retry, the CompAck wait -- is {sv:class}`chi_home_core`, which
+has no links. `chi_test_home` adds the two links, the routing and the random
+policy; a system with a network puts the same core on the network instead,
+saying where messages go (`to_rn_*`, `to_sn_*`, `sn_of`) and how each
+request's choices are drawn (`draw`).
 | `set_error(addr, NDERR)` | the Home answers that line with NDERR itself, without the SN |
 
 ## The memory model

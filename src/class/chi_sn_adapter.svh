@@ -55,10 +55,14 @@ class chi_sn_adapter extends fw_component;
     endfunction
 
     // The line ticket is taken here, on arrival, so same-line requests are
-    // served in the order they arrived.
+    // served in the order they arrived; and a write's DBID, when one is free,
+    // so DBIDs follow arrival order rather than the order in which requests
+    // to different lines happen to be served at one time.
     task chi_req(input chi_req_flit_t f);
         int unsigned t = m_lines.ticket(f.addr);
-        fork serve(f, t); join_none
+        chi_txnid_t  dbid = '0;
+        bit          pre = (f.opcode != CHI_REQ_READ_NO_SNP) && m_dbids.try_alloc(dbid);
+        fork serve(f, t, dbid, pre); join_none
     endtask
 
     task chi_dat(input chi_dat_flit_t f);
@@ -75,7 +79,7 @@ class chi_sn_adapter extends fw_component;
         return x;
     endfunction
 
-    task serve(chi_req_flit_t f, int unsigned ticket);
+    task serve(chi_req_flit_t f, int unsigned ticket, chi_txnid_t dbid, bit pre);
         chi_completer_policy p = pol;
         if (randomize_policy) begin
             p = new();
@@ -87,8 +91,11 @@ class chi_sn_adapter extends fw_component;
         m_lines.wait_turn(f.addr, ticket);
         if (f.opcode == CHI_REQ_READ_NO_SNP)                      serve_read(f);
         else if (f.opcode inside {CHI_REQ_WRITE_NO_SNP_FULL,
-                                  CHI_REQ_WRITE_NO_SNP_PTL})       serve_write(f, p);
-        else error($sformatf("unsupported request %s", f.opcode.name()));
+                                  CHI_REQ_WRITE_NO_SNP_PTL})       serve_write(f, p, dbid, pre);
+        else begin
+            error($sformatf("unsupported request %s", f.opcode.name()));
+            if (pre) m_dbids.free(dbid);
+        end
         m_lines.unlock(f.addr);
     endtask
 
@@ -124,8 +131,7 @@ class chi_sn_adapter extends fw_component;
         end
     endtask
 
-    task serve_write(chi_req_flit_t f, chi_completer_policy p);
-        chi_txnid_t    dbid;
+    task serve_write(chi_req_flit_t f, chi_completer_policy p, chi_txnid_t dbid, bit pre);
         chi_txn_inbox  ib = new();
         chi_rsp_flit_t s = '0;
         logic [1:0]    ids[$];
@@ -135,7 +141,7 @@ class chi_sn_adapter extends fw_component;
         bit            cancelled = 0;
         logic [63:0]   be = '0;
 
-        m_dbids.alloc(dbid);
+        if (!pre) m_dbids.alloc(dbid);
         m_wr[dbid] = ib;
         chi_data_ids(ids, f.addr, f.sz.s.size, cfg.data_w);
 

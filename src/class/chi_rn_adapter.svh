@@ -24,12 +24,23 @@ class chi_rn_adapter extends fw_component;
 
     chi_link_cfg   cfg;
     chi_nodeid_t   node_id = 1;
-    chi_nodeid_t   home_id = 2;        // the one target (a trivial SAM)
+    chi_nodeid_t   home_id = 2;        // the target, unless tgt_of() is overridden
     int unsigned   n_errors;
 
     local chi_id_pool   m_ids;
     local chi_txn_inbox m_txn[chi_txnid_t];
-    local int unsigned  m_pcrd[16];     // banked P-credits by type
+    // P-credits (B2.10). A PCrdGrant may serve any retried request of its
+    // type, so when several wait, which one gets it is the adapter's choice.
+    // It is made deterministically, whatever the order in which processes
+    // run within one time step (as chi_id_pool's): a credit granted at time
+    // t, and a request that starts waiting at time t, take part only in
+    // decisions made after t; each decision gives the credits there are to
+    // the waiting requests with the lowest TxnIDs.
+    local realtime      m_pcrd_t[16][$];             // unassigned credits by type: when granted
+    local realtime      m_pwait_t[chi_txnid_t];      // waiting requests: since when
+    local logic [3:0]   m_pwait_type[chi_txnid_t];
+    local bit           m_pgranted[chi_txnid_t];
+    local int unsigned  m_pcrd_ev;                   // bumps on every grant and assignment
 
     function new(string name, fw_component parent, chi_link_cfg cfg = null,
                  int unsigned max_outstanding = 64);
@@ -52,7 +63,8 @@ class chi_rn_adapter extends fw_component;
     // ---- inbound (never blocks) --------------------------------------------
     task chi_rsp(input chi_rsp_flit_t f);
         if (f.opcode == CHI_RSP_PCRD_GRANT) begin
-            m_pcrd[f.pcrd_type]++;
+            m_pcrd_t[f.pcrd_type].push_back($realtime);
+            m_pcrd_ev++;
         end else if (m_txn.exists(f.txn_id)) begin
             m_txn[f.txn_id].push_rsp(f);
         end else begin
@@ -69,11 +81,59 @@ class chi_rn_adapter extends fw_component;
         error($sformatf("snoop %s to an RN-I", f.opcode.name()));
     endtask
 
+    // ---- P-credits -----------------------------------------------------------
+    // Give the credits granted before now to the requests waiting since
+    // before now, lowest TxnID first. The same at any point of a time step.
+    local function void assign_pcrd(logic [3:0] ty);
+        while (m_pcrd_t[ty].size() != 0 && m_pcrd_t[ty][0] < $realtime) begin
+            chi_txnid_t best;
+            bit         found = 0;
+            foreach (m_pwait_t[id])                       // ascending TxnID
+                if (!found && m_pwait_type[id] == ty && !m_pgranted[id] && m_pwait_t[id] < $realtime) begin
+                    best  = id;
+                    found = 1;
+                end
+            if (!found) break;
+            void'(m_pcrd_t[ty].pop_front());
+            m_pgranted[best] = 1;
+            m_pcrd_ev++;
+        end
+    endfunction
+
+    // Wait for a credit of type `ty` for retried request `id`.
+    local task take_pcrd(chi_txnid_t id, logic [3:0] ty);
+        m_pwait_t[id]    = $realtime;
+        m_pwait_type[id] = ty;
+        m_pgranted[id]   = 0;
+        forever begin
+            int unsigned seen = m_pcrd_ev;
+            assign_pcrd(ty);
+            if (m_pgranted[id]) break;
+            // Something from this time step may decide it after now: look
+            // again in the next one. Otherwise wait for a grant.
+            if (m_pwait_t[id] == $realtime ||
+                (m_pcrd_t[ty].size() != 0 && m_pcrd_t[ty][m_pcrd_t[ty].size() - 1] == $realtime))
+                #1;
+            else
+                wait (m_pcrd_ev != seen);
+        end
+        m_pwait_t.delete(id);
+        m_pwait_type.delete(id);
+        m_pgranted.delete(id);
+    endtask
+
     // ---- one transaction ----------------------------------------------------
+    // The requester's system address map (IHI0050H B1.4): the Home that
+    // serves an address. One Home (home_id) unless a subclass overrides it,
+    // as a system with several Home slices does.
+    virtual function chi_nodeid_t tgt_of(chi_addr_t addr);
+        return home_id;
+    endfunction
+
     function chi_req_flit_t mk_req(chi_xact_req_t r, chi_txnid_t id);
         chi_req_flit_t f = '0;
         f.qos            = r.qos;
-        f.tgt_id         = home_id;
+        f.tgt_id         = tgt_of(r.addr);
         f.src_id         = node_id;
         f.txn_id         = id;
         f.opcode         = r.opcode;
@@ -222,8 +282,7 @@ class chi_rn_adapter extends fw_component;
             if (!retry) break;
             // B2.10: re-send only with a credit of the type the RetryAck named
             // (a PCrdGrant may have arrived first and be banked already).
-            wait (m_pcrd[retry_type] != 0);
-            m_pcrd[retry_type]--;
+            take_pcrd(id, retry_type);
             f.allow_retry = 1'b0;
             f.pcrd_type   = retry_type;
         end

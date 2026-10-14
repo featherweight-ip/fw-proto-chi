@@ -243,6 +243,34 @@ module l2_rn_sn_unit_test;
         `FAIL_UNLESS_EQUAL(retries, env.home.n_retries)
     `SVTEST_END
 
+    // Retries with many transactions in flight: several retried requests
+    // wait for P-credits of one type at once, and each PCrdGrant serves
+    // exactly one of them (B2.10) -- never two, which the flow checker would
+    // flag as AllowRetry=0 without a credit (R8) and, at the end, as unused
+    // credits (R9).
+    `SVTEST(retry_concurrent)
+        int bad_total = 0, retries = 0;
+        int unsigned home_retries0 = env.home.n_retries;
+        env.home.pol.retry_pct = 50;
+        for (int i = 0; i < 32; i++) fork
+            automatic int k = i;
+            begin
+                chi_xact_rsp_t rsp;
+                int bad;
+                chi_addr_t a = {38'd0, 8'(k), 6'b0} + 52'h20000;
+                write(CHI_REQ_WRITE_NO_SNP_FULL, a, 3'd6, rand_line(), '1, rsp);
+                retries += rsp.n_retries;
+                read_check(CHI_REQ_READ_ONCE, a, 3'd6, CHI_ORDER_NONE, 0, bad, rsp);
+                retries += rsp.n_retries;
+                bad_total += bad;
+            end
+        join_none
+        wait fork;
+        `FAIL_UNLESS_EQUAL(bad_total, 0)
+        `FAIL_UNLESS(retries > 1)
+        `FAIL_UNLESS_EQUAL(retries, env.home.n_retries - home_retries0)
+    `SVTEST_END
+
     // Every flow shape the Home can produce (the goal in the generated
     // tables) is seen and classified by the flow checker, and the messages
     // that are not part of a shape -- RetryAck with its PCrdGrant,
