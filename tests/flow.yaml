@@ -258,7 +258,7 @@ fragment:
     with:
       type: svunitTest
       base: unit
-      include: [l2_checker_teeth_unit_test.sv]
+      include: [l2_checker_teeth_unit_test.sv, coh_rules_unit_test.sv]
 
   - name: l2-checker-teeth-runner
     uses: hdltest.svunit.TestRunner

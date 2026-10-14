@@ -17,10 +17,10 @@ dfm run tests               # every suite x view (tlm, xtor)
 dfm run lint-rtl            # Verilator lint, held to zero findings
 dfm run tables-check        # src/gen matches tables/ (after editing tables/chi_flows.yaml,
                             #   run python3 tables/gen_flow_tables.py)
-python3 tables/table_teeth.py   # table-cell mutants: each must fail an L2 suite (~25 min;
+python3 tables/table_teeth.py   # table-cell mutants: each must fail an L2 suite (~50 min;
                                 #   -k PATTERN for a subset, --list to see them; --formal
                                 #   judges them by the transaction-level proofs instead)
-dfm run fv-tl               # transaction-level proofs of the flow automaton (~10 s;
+dfm run fv-tl               # transaction-level proofs of the flow and snoop automata and the Home (~3 min;
                             #   or python3 tests/formal_tl/run.py, which prints witnesses)
 dfm run fv                  # formal BMC of the link layer
 dfm run fv-prove            # k-induction (control and credit properties)

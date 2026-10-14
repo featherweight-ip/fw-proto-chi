@@ -91,6 +91,30 @@ module l2_checker_teeth_unit_test;
         chk.observe(m);
     endfunction
 
+    // A snoop from the Home to the RN (the RN answers UP to (HN, TxnID)).
+    function automatic void snp(chi_snp_opcode_e op, chi_txnid_t txn, bit ret = 0, bit dngsd = 1);
+        chi_msg m = new("rn", CHI_DIR_DOWN, CHI_CH_SNP);
+        m.snp = '0;
+        m.snp.src_id = HN; m.snp.txn_id = txn; m.snp.opcode = op;
+        m.snp.ret_to_src = ret; m.snp.do_not_go_to_sd = dngsd;
+        chk.observe(m);
+    endfunction
+
+    // A snoop response UP from the RN.
+    function automatic void snp_rsp(chi_txnid_t txn, logic [2:0] resp, chi_resperr_e e = CHI_RESPERR_OK);
+        chi_msg m = new("rn", CHI_DIR_UP, CHI_CH_RSP);
+        m.rsp = '0;
+        m.rsp.tgt_id = HN; m.rsp.src_id = RN; m.rsp.txn_id = txn; m.rsp.opcode = CHI_RSP_SNP_RESP;
+        m.rsp.resp = resp; m.rsp.resp_err = e;
+        chk.observe(m);
+    endfunction
+
+    // Snoop data UP from the RN.
+    function automatic void snp_dat(chi_dat_opcode_e op, chi_txnid_t txn, logic [1:0] id, logic [2:0] resp,
+                                    chi_resperr_e e = CHI_RESPERR_OK, logic [63:0] be = 64'hffff_ffff);
+        dat(op, txn, id, CHI_DIR_UP, HN, RN, 0, resp, e, be);
+    endfunction
+
     // A legal full-line read and write (the control).
     function automatic void legal_read(chi_txnid_t t);
         req(CHI_REQ_READ_NO_SNP, t);
@@ -596,6 +620,529 @@ module l2_checker_teeth_unit_test;
         req(CHI_REQ_WRITE_NO_SNP_FULL, 1, CHI_ORDER_NONE, 1);
         rsp(CHI_RSP_DBID_RESP, 1, 7, CHI_DIR_DOWN, RN, SN);
         `EXPECT_RULE("R13")
+    `SVTEST_END
+
+    // K.03: a request with no flow-table entry (ReadNotSharedDirty), a
+    // forwarding snoop and its response, and a WriteBackPtl with its DBID and
+    // data are counted unchecked, not failed. A response that belongs to
+    // nothing is still R2.
+    `SVTEST(unchecked_not_failed)
+        chi_msg m;
+        string rs = "REQ CHI_REQ_READ_NOT_SHARED_DIRTY", cb = "DAT CHI_DAT_COPY_BACK_WRITE_DATA";
+        req(CHI_REQ_READ_NOT_SHARED_DIRTY, 1, CHI_ORDER_NONE, 1);
+        m = new("rn", CHI_DIR_DOWN, CHI_CH_SNP);
+        m.snp = '0; m.snp.src_id = HN; m.snp.txn_id = 5; m.snp.opcode = CHI_SNP_SHARED_FWD;
+        chk.observe(m);
+        m = new("rn", CHI_DIR_UP, CHI_CH_RSP);
+        m.rsp = '0; m.rsp.tgt_id = HN; m.rsp.src_id = RN; m.rsp.txn_id = 5; m.rsp.opcode = CHI_RSP_SNP_RESP_FWDED;
+        chk.observe(m);
+        dat(CHI_DAT_COMP_DATA, 1, 0, CHI_DIR_DOWN, RN, HN, 9);
+        dat(CHI_DAT_COMP_DATA, 1, 2, CHI_DIR_DOWN, RN, HN, 9);
+        rsp(CHI_RSP_COMP_ACK, 9, 0, CHI_DIR_UP, HN, RN);
+        req(CHI_REQ_WRITE_BACK_PTL, 2);
+        rsp(CHI_RSP_COMP_DBID_RESP, 2, 4);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 4, 0, CHI_DIR_UP, HN, RN);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 4, 2, CHI_DIR_UP, HN, RN);
+        legal_read(3);
+        `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
+        `FAIL_UNLESS_EQUAL(chk.n_unchecked, 10)
+        `FAIL_UNLESS_EQUAL(chk.unchecked_hits[rs], 1)
+        `FAIL_UNLESS_EQUAL(chk.unchecked_hits[cb], 2)
+        `FAIL_UNLESS_EQUAL(chk.check_quiescent(), 0)
+        rsp(CHI_RSP_COMP, 7);
+        `EXPECT_RULE("R2")
+        `FAIL_UNLESS_EQUAL(chk.n_unchecked, 10)
+    `SVTEST_END
+
+    // ---- the coherent subset (K.05) ------------------------------------------------
+    localparam chi_req_opcode_e COH_READS[3] = '{CHI_REQ_READ_CLEAN, CHI_REQ_READ_SHARED, CHI_REQ_READ_UNIQUE};
+    localparam chi_req_opcode_e DATALESS[6]  = '{CHI_REQ_CLEAN_UNIQUE, CHI_REQ_MAKE_UNIQUE, CHI_REQ_EVICT,
+                                                CHI_REQ_CLEAN_SHARED, CHI_REQ_CLEAN_INVALID, CHI_REQ_MAKE_INVALID};
+    localparam chi_req_opcode_e COPYBACKS[3] = '{CHI_REQ_WRITE_BACK_FULL, CHI_REQ_WRITE_CLEAN_FULL,
+                                                CHI_REQ_WRITE_EVICT_FULL};
+    localparam chi_snp_opcode_e SNOOPS[7] = '{CHI_SNP_ONCE, CHI_SNP_CLEAN, CHI_SNP_SHARED, CHI_SNP_UNIQUE,
+                                              CHI_SNP_CLEAN_SHARED, CHI_SNP_CLEAN_INVALID, CHI_SNP_MAKE_INVALID};
+
+    `SVTEST(legal_coherent_flows_pass)
+        // ReadShared, CompData_UC, CompAck (B2.3.1.1)
+        req(CHI_REQ_READ_SHARED, 1, CHI_ORDER_NONE, 1);
+        dat(CHI_DAT_COMP_DATA, 1, 0, CHI_DIR_DOWN, RN, HN, 9, 3'd2);
+        dat(CHI_DAT_COMP_DATA, 1, 2, CHI_DIR_DOWN, RN, HN, 9, 3'd2);
+        rsp(CHI_RSP_COMP_ACK, 9, 0, CHI_DIR_UP, HN, RN);
+        // ReadUnique by separate responses
+        req(CHI_REQ_READ_UNIQUE, 2, CHI_ORDER_NONE, 1);
+        rsp(CHI_RSP_RESP_SEP_DATA, 2, 10);
+        dat(CHI_DAT_DATA_SEP_RESP, 2, 0);
+        dat(CHI_DAT_DATA_SEP_RESP, 2, 2);
+        rsp(CHI_RSP_COMP_ACK, 10, 0, CHI_DIR_UP, HN, RN);
+        // CleanUnique: Comp_UC, CompAck to (Home, DBID) (B2.3.5 alt 2, B2.5.2)
+        req(CHI_REQ_CLEAN_UNIQUE, 3, CHI_ORDER_NONE, 1);
+        rsp(CHI_RSP_COMP, 3, 11);
+        rsp(CHI_RSP_COMP_ACK, 11, 0, CHI_DIR_UP, HN, RN);
+        // Evict and CleanShared: Comp only (B2.3.5 alt 1)
+        req(CHI_REQ_EVICT, 4);
+        rsp(CHI_RSP_COMP, 4);
+        req(CHI_REQ_CLEAN_SHARED, 5);
+        rsp(CHI_RSP_COMP, 5, 0, CHI_DIR_DOWN, RN, HN, 0, CHI_RESPERR_NDERR);
+        // WriteBackFull: CompDBIDResp, CopyBackWriteData_UD_PD (B2.3.2.3 alt 2)
+        req(CHI_REQ_WRITE_BACK_FULL, 6);
+        rsp(CHI_RSP_COMP_DBID_RESP, 6, 12);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 12, 0, CHI_DIR_UP, HN, RN, 0, 3'd6);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 12, 2, CHI_DIR_UP, HN, RN, 0, 3'd6);
+        // ... a stale one: CopyBackWriteData_I, every BE 0 (B2.9.3.1)
+        req(CHI_REQ_WRITE_EVICT_FULL, 7);
+        rsp(CHI_RSP_COMP_DBID_RESP, 7, 13);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 13, 0, CHI_DIR_UP, HN, RN, 0, 3'd0, CHI_RESPERR_OK, '0);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 13, 2, CHI_DIR_UP, HN, RN, 0, 3'd0, CHI_RESPERR_OK, '0);
+        // ... CAH = 1: Comp, CompAck although ExpCompAck = 0 (alt 1a)
+        req(CHI_REQ_WRITE_CLEAN_FULL, 8, CHI_ORDER_NONE, 0, 1, 0, 1);
+        rsp(CHI_RSP_COMP, 8, 14);
+        rsp(CHI_RSP_COMP_ACK, 14, 0, CHI_DIR_UP, HN, RN);
+        // Snoops: SnpShared -> SnpResp_SC; SnpUnique -> SnpRespData_I_PD;
+        // SnpCleanInvalid -> SnpRespDataPtl_I_PD with some bytes; SnpMakeInvalid
+        // -> SnpResp_I; SnpOnce (DoNotGoToSD may be 0) -> SnpRespData_SD
+        snp(CHI_SNP_SHARED, 20, 1);
+        snp_rsp(20, 3'd1);
+        snp(CHI_SNP_UNIQUE, 21);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 21, 2, 3'd4);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 21, 0, 3'd4);
+        snp(CHI_SNP_CLEAN_INVALID, 22);
+        snp_dat(CHI_DAT_SNP_RESP_DATA_PTL, 22, 0, 3'd4, CHI_RESPERR_OK, 32'h00ff);
+        snp_dat(CHI_DAT_SNP_RESP_DATA_PTL, 22, 2, 3'd4, CHI_RESPERR_OK, 32'h0);
+        snp(CHI_SNP_MAKE_INVALID, 23);
+        snp_rsp(23, 3'd0, CHI_RESPERR_NDERR);
+        snp(CHI_SNP_ONCE, 24, 0, 0);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 24, 0, 3'd3);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 24, 2, 3'd3);
+        // a snoop TxnID is free again once answered
+        snp(CHI_SNP_SHARED, 20);
+        snp_rsp(20, 3'd0);
+        `FAIL_UNLESS_EQUAL(chk.check_quiescent(), 0)
+        if (chk.n_errors != 0) $display("unexpected: %s", chk.last_error);
+        `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
+        `FAIL_UNLESS_EQUAL(chk.n_unchecked, 0)
+        `FAIL_UNLESS_EQUAL(chk.n_txns_done, 8)
+        `FAIL_UNLESS_EQUAL(chk.n_snps_done, 6)
+        `FAIL_UNLESS_EQUAL(chk.shape_hits[CHI_FT_RD_HOME_COMPDATA], 1)
+        `FAIL_UNLESS_EQUAL(chk.shape_hits[CHI_FT_RD_HOME_SEP], 1)
+        `FAIL_UNLESS_EQUAL(chk.shape_hits[CHI_FT_DL_COMP], 3)
+        `FAIL_UNLESS_EQUAL(chk.shape_hits[CHI_FT_CB_DATA], 2)
+        `FAIL_UNLESS_EQUAL(chk.shape_hits[CHI_FT_CB_NO_DATA], 1)
+    `SVTEST_END
+
+    // ExpCompAck for every coherent request, against Table B2.8 (R7).
+    `SVTEST(r7_ack_matrix)
+        int bad = 0;
+        foreach (COH_READS[i]) for (int a = 0; a < 2; a++) begin
+            bit want = spec_ack_required(COH_READS[i]) && !a || spec_ack_forbidden(COH_READS[i]) && a;
+            chk.reset();
+            req(COH_READS[i], 1, CHI_ORDER_NONE, a);
+            if ((hits("R7") != 0) != want) begin
+                $display("R7 %s ack=%0d: flagged=%0d", COH_READS[i].name(), a, hits("R7") != 0);
+                bad++;
+            end
+        end
+        foreach (DATALESS[i]) for (int a = 0; a < 2; a++) begin
+            bit want = spec_ack_required(DATALESS[i]) && !a || spec_ack_forbidden(DATALESS[i]) && a;
+            chk.reset();
+            req(DATALESS[i], 1, CHI_ORDER_NONE, a);
+            if ((hits("R7") != 0) != want) begin
+                $display("R7 %s ack=%0d: flagged=%0d", DATALESS[i].name(), a, hits("R7") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    `SVTEST(r7_dataless_and_copyback_ack)
+        // CompAck for a CleanUnique before its Comp
+        req(CHI_REQ_CLEAN_UNIQUE, 1, CHI_ORDER_NONE, 1);
+        rsp(CHI_RSP_COMP_ACK, 0, 0, CHI_DIR_UP, HN, RN);
+        `EXPECT_RULE("R7")
+        chk.reset();
+        // CompAck after a CopyBack's CompDBIDResp (B2.3.2.3: data, not CompAck)
+        req(CHI_REQ_WRITE_BACK_FULL, 1, CHI_ORDER_NONE, 1);
+        rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+        rsp(CHI_RSP_COMP_ACK, 7, 0, CHI_DIR_UP, HN, RN);
+        `EXPECT_RULE("R7")
+        chk.reset();
+        // a CopyBack given Comp must send CompAck, even with ExpCompAck = 0
+        req(CHI_REQ_WRITE_BACK_FULL, 1, CHI_ORDER_NONE, 0, 1, 0, 1);
+        rsp(CHI_RSP_COMP, 1, 7);
+        `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
+        `FAIL_UNLESS(chk.check_quiescent() == 1)
+        `EXPECT_RULE("R9")
+    `SVTEST_END
+
+    // Table B2.13: Comp to a CopyBack only with CAH = 1, against the oracle.
+    `SVTEST(r13_copyback_comp_matrix)
+        int bad = 0;
+        foreach (COPYBACKS[i]) for (int cah = 0; cah < 2; cah++) begin
+            chk.reset();
+            req(COPYBACKS[i], 1, CHI_ORDER_NONE, 0, 1, 0, cah);
+            rsp(CHI_RSP_COMP, 1, 7);
+            rsp(CHI_RSP_COMP_ACK, 7, 0, CHI_DIR_UP, HN, RN);
+            if ((hits("R13") != 0) == spec_cb_comp_ok(COPYBACKS[i], cah)) begin
+                $display("R13 %s CAH=%0d: flagged=%0d", COPYBACKS[i].name(), cah, hits("R13") != 0);
+                bad++;
+            end
+            if (hits("R3") != 0) begin          // CAH is not Excl (B13.10.28)
+                $display("R3 %s CAH=%0d: %s", COPYBACKS[i].name(), cah, chk.last_error);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    `SVTEST(r3_coherent_wrong_class)
+        req(CHI_REQ_CLEAN_UNIQUE, 1, CHI_ORDER_NONE, 1);
+        dat(CHI_DAT_COMP_DATA, 1, 0);                               // a Dataless request has no data
+        `EXPECT_RULE("R3")
+        chk.reset();
+        req(CHI_REQ_WRITE_BACK_FULL, 1);
+        rsp(CHI_RSP_DBID_RESP, 1, 7);                               // a CopyBack gets CompDBIDResp
+        `EXPECT_RULE("R3")
+        chk.reset();
+        req(CHI_REQ_WRITE_BACK_FULL, 1);
+        rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+        dat(CHI_DAT_NON_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN);
+        `EXPECT_RULE("R3")
+        chk.reset();
+        req(CHI_REQ_EVICT, 1);
+        rsp(CHI_RSP_COMP, 1);
+        rsp(CHI_RSP_COMP, 1);
+        `EXPECT_RULE("R2")                                          // done after the first
+        chk.reset();
+        req(CHI_REQ_WRITE_EVICT_FULL, 1, CHI_ORDER_NONE, 0, 1, 0, 1);
+        rsp(CHI_RSP_COMP, 1, 7);
+        rsp(CHI_RSP_COMP_DBID_RESP, 1, 8);                          // a second completion
+        `EXPECT_RULE("R3")
+    `SVTEST_END
+
+    // Excl for every coherent read and Dataless request, against B13.10.27
+    // (a CopyBack's Excl bit is CAH: r13_copyback_comp_matrix).
+    `SVTEST(r3_excl_coherent_matrix)
+        int bad = 0;
+        foreach (COH_READS[i]) begin
+            chk.reset();
+            req(COH_READS[i], 1, CHI_ORDER_NONE, 1, 1, 0, 1);
+            if ((hits("R3") != 0) == spec_excl_ok(COH_READS[i])) bad++;
+        end
+        foreach (DATALESS[i]) begin
+            chk.reset();
+            req(DATALESS[i], 1, CHI_ORDER_NONE, spec_ack_required(DATALESS[i]), 1, 0, 1);
+            if ((hits("R3") != 0) == spec_excl_ok(DATALESS[i])) bad++;
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    `SVTEST(r6_r12_copyback_data)
+        req(CHI_REQ_WRITE_BACK_FULL, 1);
+        rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd6);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 2, CHI_DIR_UP, HN, RN, 0, 3'd2);   // Resp changed
+        `EXPECT_RULE("R6")
+        chk.reset();
+        req(CHI_REQ_WRITE_BACK_FULL, 1);
+        rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd0, CHI_RESPERR_OK, 32'h1);  // _I, a byte
+        `EXPECT_RULE("R12")
+        chk.reset();
+        req(CHI_REQ_WRITE_CLEAN_FULL, 1);
+        rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd6, CHI_RESPERR_OK, 32'hfffe); // Full, a byte off
+        `EXPECT_RULE("R12")
+        chk.reset();
+        req(CHI_REQ_WRITE_BACK_FULL, 1, CHI_ORDER_NONE, 0, 1, 0, 1);
+        rsp(CHI_RSP_COMP, 1, 7);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd6);   // data after Comp
+        `EXPECT_RULE("R6")
+    `SVTEST_END
+
+    // Every (coherent request, message, RespErr), against spec_resperr_ok.
+    // Excl is set (CAH on a CopyBack) so the per-message tables alone decide.
+    `SVTEST(r11_resperr_coherent_matrix)
+        chi_resperr_e errs[4] = '{CHI_RESPERR_OK, CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR};
+        msg_e rd_msgs[3] = '{M_COMP_DATA, M_DSR, M_RSD};
+        msg_e cb_msgs[3] = '{M_COMP, M_COMP_DBID, M_CBWD};
+        int bad = 0, n = 0;
+        foreach (COH_READS[i]) foreach (rd_msgs[j]) foreach (errs[k]) begin
+            chi_resperr_e e = errs[k];
+            chk.reset();
+            req(COH_READS[i], 1, CHI_ORDER_NONE, 1, 1, 0, 1);
+            case (rd_msgs[j])
+                M_COMP_DATA: dat(CHI_DAT_COMP_DATA, 1, 0, CHI_DIR_DOWN, RN, HN, 0, 0, e);
+                M_DSR:       dat(CHI_DAT_DATA_SEP_RESP, 1, 0, CHI_DIR_DOWN, RN, HN, 0, 0, e);
+                default:     rsp(CHI_RSP_RESP_SEP_DATA, 1, 0, CHI_DIR_DOWN, RN, HN, 0, e);
+            endcase
+            n++;
+            if ((hits("R11") != 0) == spec_resperr_ok(COH_READS[i], rd_msgs[j], e)) begin
+                $display("R11 %s %s %s: flagged=%0d", COH_READS[i].name(), rd_msgs[j].name(), e.name(), hits("R11") != 0);
+                bad++;
+            end
+        end
+        foreach (DATALESS[i]) foreach (errs[k]) begin
+            chi_resperr_e e = errs[k];
+            chk.reset();
+            req(DATALESS[i], 1, CHI_ORDER_NONE, spec_ack_required(DATALESS[i]), 1, 0, 1);
+            rsp(CHI_RSP_COMP, 1, 0, CHI_DIR_DOWN, RN, HN, 0, e);
+            n++;
+            if ((hits("R11") != 0) == spec_resperr_ok(DATALESS[i], M_COMP, e)) begin
+                $display("R11 %s Comp %s: flagged=%0d", DATALESS[i].name(), e.name(), hits("R11") != 0);
+                bad++;
+            end
+        end
+        foreach (COPYBACKS[i]) foreach (cb_msgs[j]) foreach (errs[k]) begin
+            chi_resperr_e e = errs[k];
+            chk.reset();
+            req(COPYBACKS[i], 1, CHI_ORDER_NONE, 0, 1, 0, 1);
+            case (cb_msgs[j])
+                M_COMP:      rsp(CHI_RSP_COMP, 1, 7, CHI_DIR_DOWN, RN, HN, 0, e);
+                M_COMP_DBID: rsp(CHI_RSP_COMP_DBID_RESP, 1, 7, CHI_DIR_DOWN, RN, HN, 0, e);
+                default: begin
+                    rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+                    dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd6, e);
+                end
+            endcase
+            n++;
+            if ((hits("R11") != 0) == spec_resperr_ok(COPYBACKS[i], cb_msgs[j], e)) begin
+                $display("R11 %s %s %s: flagged=%0d", COPYBACKS[i].name(), cb_msgs[j].name(), e.name(), hits("R11") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(n, 96)
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    // Every covered snoop: SnpResp is a full answer; snoop data is permitted
+    // where the oracle says (R14); RespErr per Table B9.15 (R11).
+    `SVTEST(r14_snoop_matrix)
+        chi_resperr_e errs[4] = '{CHI_RESPERR_OK, CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR};
+        int bad = 0;
+        foreach (SNOOPS[i]) begin
+            bit ret0 = 0;
+            chk.reset();
+            snp(SNOOPS[i], 1, ret0, 1);
+            snp_rsp(1, 3'd0);
+            if (chk.n_errors != 0 || chk.n_open() != 0 || chk.n_unchecked != 0 || chk.n_snps_done != 1) begin
+                $display("SnpResp to %s: %s", SNOOPS[i].name(), chk.last_error);
+                bad++;
+            end
+            chk.reset();
+            snp(SNOOPS[i], 1, ret0, 1);
+            snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd4);
+            snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 2, 3'd4);
+            if ((hits("R14") != 0) == spec_snp_data_ok(SNOOPS[i])) begin
+                $display("R14 data to %s: flagged=%0d", SNOOPS[i].name(), hits("R14") != 0);
+                bad++;
+            end
+            foreach (errs[k]) for (int d = 0; d < 2; d++) begin
+                if (d && !spec_snp_data_ok(SNOOPS[i])) continue;
+                chk.reset();
+                snp(SNOOPS[i], 1, ret0, 1);
+                if (d) snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd4, errs[k]);
+                else   snp_rsp(1, 3'd0, errs[k]);
+                if ((hits("R11") != 0) == spec_snp_resperr_ok(d, errs[k])) begin
+                    $display("R11 %s %s %s: flagged=%0d", SNOOPS[i].name(), d ? "data" : "SnpResp",
+                             errs[k].name(), hits("R11") != 0);
+                    bad++;
+                end
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    `SVTEST(r14_snoop_faults)
+        snp(CHI_SNP_UNIQUE, 1, 0, 0);                    // DoNotGoToSD must be 1 (B13.10.36)
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_CLEAN_INVALID, 1, 1, 1);             // RetToSrc must be 0 (B4.9)
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_rsp(1, 3'd1);
+        snp_rsp(1, 3'd1);                                // answered twice
+        `EXPECT_RULE("R2")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd5);
+        snp_rsp(1, 3'd1);                                // SnpResp after data
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd5);
+        snp_dat(CHI_DAT_SNP_RESP_DATA_PTL, 1, 2, 3'd5); // mixed
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 1, 3'd5);      // no DataID 1 on a 256-bit link
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd5);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd5);      // DataID twice
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd5);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 2, 3'd4);      // Resp changed
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_UNIQUE, 1);
+        snp_dat(CHI_DAT_SNP_RESP_DATA, 1, 0, 3'd4, CHI_RESPERR_OK, 32'h7fff_ffff);   // a byte off (B2.9.3.3)
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp_rsp(1, 3'd1, CHI_RESPERR_NDERR);             // NDERR reports I (B9.1.3)
+        `EXPECT_RULE("R14")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        snp(CHI_SNP_UNIQUE, 1);                          // TxnID outstanding
+        `EXPECT_RULE("R1")
+        chk.reset();
+        snp_rsp(3, 3'd0);                                // answers nothing
+        `EXPECT_RULE("R2")
+        chk.reset();
+        snp(CHI_SNP_SHARED, 1);
+        `FAIL_UNLESS(chk.check_quiescent() == 1)         // never answered
+        `EXPECT_RULE("R9")
+    `SVTEST_END
+
+
+    // Every response and data opcode of the subsets, aimed at a transaction of
+    // each class, against the oracle's class membership (R3). Responses go to
+    // the requester's TxnID; data to the requester's TxnID for a read or a
+    // Dataless request, and to (Home, DBID) after the DBID for a write or a
+    // CopyBack.
+    `SVTEST(r3_class_matrix)
+        chi_req_opcode_e reps[4] = '{CHI_REQ_READ_SHARED, CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_EVICT,
+                                     CHI_REQ_WRITE_BACK_FULL};
+        chi_rsp_opcode_e rsps[7] = '{CHI_RSP_READ_RECEIPT, CHI_RSP_RESP_SEP_DATA, CHI_RSP_DBID_RESP,
+                                     CHI_RSP_DBID_RESP_ORD, CHI_RSP_COMP_DBID_RESP, CHI_RSP_COMP,
+                                     CHI_RSP_RETRY_ACK};
+        chi_dat_opcode_e dats[5] = '{CHI_DAT_COMP_DATA, CHI_DAT_DATA_SEP_RESP, CHI_DAT_NON_COPY_BACK_WRITE_DATA,
+                                     CHI_DAT_WRITE_DATA_CANCEL, CHI_DAT_COPY_BACK_WRITE_DATA};
+        int bad = 0;
+        foreach (reps[c]) begin
+            chi_req_opcode_e q = reps[c];
+            foreach (rsps[i]) begin
+                bit ok = spec_is_read(q)     ? spec_rsp_in_class(1, rsps[i]) :
+                         spec_is_write(q)    ? spec_rsp_in_class(0, rsps[i]) :
+                         spec_is_dataless(q) ? spec_dl_rsp_ok(rsps[i]) : spec_cb_rsp_ok(rsps[i]);
+                chk.reset();
+                req(q, 1, CHI_ORDER_NONE, spec_ack_required(q), 1, 0, spec_is_copyback(q));
+                rsp(rsps[i], 1, 7);
+                if ((hits("R3") != 0) == ok) begin
+                    $display("R3 %s %s: flagged=%0d", q.name(), rsps[i].name(), hits("R3") != 0);
+                    bad++;
+                end
+            end
+            foreach (dats[i]) begin
+                bit ok = spec_is_read(q)     ? spec_dat_in_class(1, dats[i]) :
+                         spec_is_write(q)    ? spec_dat_in_class(0, dats[i]) :
+                         spec_is_dataless(q) ? 1'b0 : dats[i] == CHI_DAT_COPY_BACK_WRITE_DATA;
+                chk.reset();
+                req(q, 1, CHI_ORDER_NONE, spec_ack_required(q));
+                if (spec_is_write(q) || spec_is_copyback(q)) begin
+                    rsp(spec_is_write(q) ? CHI_RSP_DBID_RESP : CHI_RSP_COMP_DBID_RESP, 1, 7);
+                    dat(dats[i], 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd6);
+                end else
+                    dat(dats[i], 1, 0);
+                if ((hits("R3") != 0) == ok) begin
+                    $display("R3 %s %s: flagged=%0d", q.name(), dats[i].name(), hits("R3") != 0);
+                    bad++;
+                end
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    // A Dataless request and a CopyBack, retried and reissued with the credit
+    // (B2.10): legal.
+    `SVTEST(r8_coherent_retry)
+        req(CHI_REQ_CLEAN_UNIQUE, 1, CHI_ORDER_NONE, 1);
+        rsp(CHI_RSP_RETRY_ACK, 1);
+        rsp(CHI_RSP_PCRD_GRANT, 0, 0, CHI_DIR_DOWN, RN, HN, 4'd0);
+        req(CHI_REQ_CLEAN_UNIQUE, 1, CHI_ORDER_NONE, 1, 0, 4'd0);
+        rsp(CHI_RSP_COMP, 1, 7);
+        rsp(CHI_RSP_COMP_ACK, 7, 0, CHI_DIR_UP, HN, RN);
+        req(CHI_REQ_WRITE_BACK_FULL, 2);
+        rsp(CHI_RSP_RETRY_ACK, 2);
+        rsp(CHI_RSP_PCRD_GRANT, 0, 0, CHI_DIR_DOWN, RN, HN, 4'd0);
+        req(CHI_REQ_WRITE_BACK_FULL, 2, CHI_ORDER_NONE, 0, 0, 4'd0);
+        rsp(CHI_RSP_COMP_DBID_RESP, 2, 8);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 8, 0, CHI_DIR_UP, HN, RN, 0, 3'd6);
+        dat(CHI_DAT_COPY_BACK_WRITE_DATA, 8, 2, CHI_DIR_UP, HN, RN, 0, 3'd6);
+        if (chk.n_errors != 0) $display("unexpected: %s", chk.last_error);
+        `FAIL_UNLESS_EQUAL(chk.n_errors, 0)
+        `FAIL_UNLESS_EQUAL(chk.check_quiescent(), 0)
+        `FAIL_UNLESS_EQUAL(chk.n_txns_done, 2)
+    `SVTEST_END
+
+    // A coherent read from a Home to an SN (B1.6: Non-snoopable only).
+    `SVTEST(r3_coherent_to_subordinate)
+        int bad = 0;
+        foreach (COH_READS[i]) begin
+            chk.reset();
+            req_hs(COH_READS[i], 1);
+            if ((hits("R3") != 0) == spec_to_sn_ok(COH_READS[i])) begin
+                $display("R3 to SN %s: flagged=%0d", COH_READS[i].name(), hits("R3") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    // CopyBackWriteData other than _I with a byte disabled, for every
+    // CopyBack, against spec_full (B2.9.3.1).
+    `SVTEST(r12_copyback_be_matrix)
+        int bad = 0;
+        foreach (COPYBACKS[i]) begin
+            chk.reset();
+            req(COPYBACKS[i], 1);
+            rsp(CHI_RSP_COMP_DBID_RESP, 1, 7);
+            dat(CHI_DAT_COPY_BACK_WRITE_DATA, 7, 0, CHI_DIR_UP, HN, RN, 0, 3'd6, CHI_RESPERR_OK, 32'hfffe);
+            if ((hits("R12") != 0) != spec_full(COPYBACKS[i])) begin
+                $display("R12 BE %s: flagged=%0d", COPYBACKS[i].name(), hits("R12") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
+    `SVTEST_END
+
+    // A forwarding response answers only a forwarding snoop (B4.3): to a
+    // covered snoop it is R14; SnpRespDataPtl RespErr per Table B9.15.
+    `SVTEST(r14_snoop_fwded_and_ptl)
+        chi_resperr_e errs[4] = '{CHI_RESPERR_OK, CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR};
+        chi_msg m;
+        int bad = 0;
+        foreach (SNOOPS[i]) for (int d = 0; d < 2; d++) begin
+            chk.reset();
+            snp(SNOOPS[i], 1);
+            if (d) snp_dat(CHI_DAT_SNP_RESP_DATA_FWDED, 1, 0, 3'd1);
+            else begin
+                m = new("rn", CHI_DIR_UP, CHI_CH_RSP);
+                m.rsp = '0; m.rsp.tgt_id = HN; m.rsp.src_id = RN; m.rsp.txn_id = 1;
+                m.rsp.opcode = CHI_RSP_SNP_RESP_FWDED;
+                chk.observe(m);
+            end
+            if (hits("R14") == 0 || chk.n_unchecked != 0) begin
+                $display("Fwded %s to %s: R14=%0d unchecked=%0d", d ? "data" : "rsp", SNOOPS[i].name(),
+                         hits("R14"), chk.n_unchecked);
+                bad++;
+            end
+        end
+        foreach (SNOOPS[i]) foreach (errs[k]) begin
+            if (!spec_snp_data_ok(SNOOPS[i])) continue;
+            chk.reset();
+            snp(SNOOPS[i], 1);
+            snp_dat(CHI_DAT_SNP_RESP_DATA_PTL, 1, 0, 3'd4, errs[k], 32'h00ff);
+            if ((hits("R11") != 0) == spec_snp_resperr_ok(1, errs[k])) begin
+                $display("R11 %s Ptl %s: flagged=%0d", SNOOPS[i].name(), errs[k].name(), hits("R11") != 0);
+                bad++;
+            end
+        end
+        `FAIL_UNLESS_EQUAL(bad, 0)
     `SVTEST_END
 
     `SVUNIT_TESTS_END

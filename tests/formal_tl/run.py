@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Prove the transaction-level properties of the flow automaton and of the
-test Home's choices (design §9 F4).
+"""Prove the transaction-level properties of the flow automaton, of the
+snoop automaton and of the test Home's choices (design §9 F4).
 
 Runs fw-hdl's formal SVUnit prover (python -m fw.hdl.formal) on
-chi_flow_fsm_unit_test.sv and chi_home_plan_unit_test.sv and reads its
-results:
+chi_flow_fsm_unit_test.sv, chi_flow_snp_unit_test.sv and
+chi_home_plan_unit_test.sv and reads its results:
 
   property (any other test)   proven = pass; counterexample = FAIL
   cover_<goal>                counterexample = reached (the witness is
@@ -30,8 +30,12 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import show_cex  # noqa: E402
 
-SVUNIT = os.path.join(ROOT, "packages", "svunit", "svunit_base")
+# The kit's own packages/, or the consuming project's when the kit is a
+# dependency (IVPM_PACKAGES, as flow.yaml's package-map).
+SVUNIT = os.path.join(os.environ.get("IVPM_PACKAGES") or os.path.join(ROOT, "packages"),
+                      "svunit", "svunit_base")
 TESTS = [os.path.join(HERE, "chi_flow_fsm_unit_test.sv"),
+         os.path.join(HERE, "chi_flow_snp_unit_test.sv"),
          os.path.join(HERE, "chi_home_plan_unit_test.sv")]
 
 
@@ -40,6 +44,7 @@ def sources(tables):
             os.path.join(SVUNIT, "svunit_pkg.sv"),
             os.path.join(ROOT, "src", "types", "chi_types_pkg.sv"),
             tables or os.path.join(ROOT, "src", "gen", "chi_flow_tables_pkg.sv"),
+            os.path.join(ROOT, "src", "gen", "chi_coh_rules_pkg.sv"),
             os.path.join(ROOT, "src", "flow", "chi_flow_fsm_pkg.sv"),
             os.path.join(ROOT, "src", "flow", "chi_home_plan_pkg.sv"),
             os.path.join(ROOT, "tests", "oracle", "chi_spec_oracle_pkg.sv")]
@@ -57,7 +62,7 @@ def test_names():
                 continue
             for mac, pre in (("`SVTEST(", ""), ("`FF_COVER(", "cover_"), ("`HP_COVER(", "cover_home_"),
                              ("`FF_COVER_REQ(", "cover_req_"), ("`FF_COVER_RSP(", "cover_"),
-                             ("`FF_COVER_DAT(", "cover_")):
+                             ("`FF_COVER_DAT(", "cover_"), ("`FS_COVER(", "cover_snp_")):
                 if mac in line:
                     out.append(pre + line.split(mac)[1].split(")")[0].split(",")[0].strip())
     return out

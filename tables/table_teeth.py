@@ -21,6 +21,7 @@ The checked-in package is restored afterwards (and on ^C), and checked.
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,8 +44,6 @@ EXPECTED_SURVIVORS = {
         "DMT is judged on RN-to-HN reads, which may not use ReqAccepted (R10)",
     "choices.sep.forbid.0.order +REQ_ACCEPTED":
         "separate responses are judged on RN-to-HN reads, which may not use ReqAccepted (R10)",
-    "classes.write.rsp -DBID_RESP_ORD":
-        "DBIDRespOrd belongs to ordered-write (OWO) flows, not produced yet",
 }
 
 
@@ -74,6 +73,10 @@ def _lists(t):
     """Every mutable list cell: (path, domain to add from, or None)."""
     cls = t["classes"]
     writes = cls["write"]["requests"]
+    cbs = cls["copyback"]["requests"]
+    coh = cls["dataless"]["requests"] + [r for r in cls["read"]["requests"]
+                                         if r not in ("READ_NO_SNP", "READ_ONCE")]
+    all_reqs = [r for d in cls.values() for r in d["requests"]]
     for c, d in cls.items():
         others = [o for o in cls if o != c]
         for k in ("requests", "rsp", "dat"):
@@ -91,10 +94,23 @@ def _lists(t):
         for m in msgs:
             yield ("resperr", rq, m), RESPERRS
     yield ("to_subordinate",), sorted(set(writes + cls["read"]["requests"]) - set(t["to_subordinate"]))
-    yield ("exclusive",), sorted(set(writes + cls["read"]["requests"]) - set(t["exclusive"]))
-    yield ("write_data", "full_be"), writes
+    # A CopyBack's Excl bit is its CAH: not a cell of `exclusive`.
+    yield ("exclusive",), sorted(set(all_reqs) - set(cbs) - set(t["exclusive"]))
+    yield ("comp_ack", "required"), sorted(set(coh) - set(t["comp_ack"]["required"]))
+    yield ("comp_ack", "forbidden"), sorted(set(coh) - set(t["comp_ack"]["forbidden"]))
+    yield ("copyback_comp_needs_cah",), None
+    yield ("write_data", "full_be"), writes + cbs
     yield ("write_data", "cancel", "from_requester"), writes
     yield ("write_data", "cancel", "from_home"), writes
+    sn = t["snoops"]
+    snoops = ["ONCE", "CLEAN", "SHARED", "UNIQUE", "CLEAN_SHARED", "CLEAN_INVALID", "MAKE_INVALID"]
+    yield ("snoops", "requests"), None
+    yield ("snoops", "rsp"), ["SNP_RESP_FWDED"]
+    yield ("snoops", "dat"), ["SNP_RESP_DATA_FWDED"]
+    yield ("snoops", "no_data"), sorted(set(snoops) - set(sn["no_data"]))
+    for m in sn["resperr"]:
+        yield ("snoops", "resperr", m), RESPERRS
+    yield ("snoops", "full_be"), sorted(set(sn["dat"]) - set(sn["full_be"]))
 
 
 def mutants(t):
@@ -102,7 +118,9 @@ def mutants(t):
     for path, dom in _lists(t):
         lst = _get(t, path)
         pid = ".".join(str(p) for p in path)
-        if len(lst) > 1:  # an empty list is not a table; drop the term instead
+        # An empty list is not a table (drop the term instead), except where
+        # empty has a meaning of its own.
+        if len(lst) > 1 or path[0] in ("snoops", "comp_ack", "copyback_comp_needs_cah"):
             for v in lst:
                 if path[0] == "resperr" and v == "OK":
                     continue  # OK is always permitted; the cell is documentation
@@ -130,10 +148,16 @@ def mutants(t):
 
 # ---- running -----------------------------------------------------------------
 
+def dfm_cmd(root):
+    """dfm from the environment this runs in (the kit's own, or a consuming
+    project's when the kit is a dependency); else through the kit's direnv."""
+    return ["dfm"] if shutil.which("dfm") else ["direnv", "exec", root, "dfm"]
+
+
 def run_suites(root):
     """(killed, which suite, kind) -- kind is 'test' or 'build'."""
     for s in SUITES:
-        p = subprocess.run(["direnv", "exec", root, "dfm", "run", s, "-u", "log"],
+        p = subprocess.run(dfm_cmd(root) + ["run", s, "-u", "log"],
                            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True)
         # A bare suite task does not gate (`tests`/`smoke` do, through the
@@ -195,6 +219,15 @@ def main():
     signal.signal(signal.SIGTERM, restore)
 
     root = g.ROOT
+    # The unmutated tables must pass, or every mutant is a "build failure"
+    # of the harness (no dfm, no environment), not of the mutant.
+    if not a.formal:
+        killed, suite, kind = run_suites(root)
+    else:
+        killed, suite, kind = run_formal(root, orig, work)
+    if killed:
+        print("baseline: the unmutated tables fail %s (%s); fix that first" % (suite, kind))
+        return 2
     rows = []
     t0 = time.time()
     try:

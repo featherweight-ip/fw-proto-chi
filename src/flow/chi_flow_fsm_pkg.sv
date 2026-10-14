@@ -11,6 +11,12 @@
 // and ReturnNID aliases), TxnID reuse (R1), P-credits (R8) and quiescence
 // (R9). The spec-derived cells come from chi_flow_tables_pkg.
 //
+// A snoop is a transaction of its own, from the Home to one snoopee, with a
+// smaller automaton (R14):
+//
+//   s = chi_fs_start(q);            // the snoop
+//   s = chi_fs_step(s, m);          // each SnpResp or SnpRespData* packet
+//
 // Synthesizable and 2-state-clean (no queues, strings or classes), so the
 // same functions run in simulation inside chi_flow_check, are proven by
 // fw-hdl's formal SVUnit flow over message sequences (tests/formal_tl), and
@@ -18,6 +24,7 @@
 package chi_flow_fsm_pkg;
     import chi_types_pkg::*;
     import chi_flow_tables_pkg::*;
+    import chi_coh_rules_pkg::chi_coh_snp_fields_ok;
 
     // Each function takes the whole message or state and reads the fields
     // that concern it (a read step never looks at BE, ...).
@@ -71,6 +78,21 @@ package chi_flow_fsm_pkg;
         FF_R13_EXCL_SEP,        // an Exclusive read with separate responses
         FF_R13_SEP_FORBIDDEN,
         FF_R13_READ_MIXED,      // a read answered by CompData and separate responses
+        // K.05: the coherent subset
+        FF_R7_ACK_REQUIRED,     // ExpCompAck = 0 where Table B2.8 requires it
+        FF_R7_ACK_FORBIDDEN,    // ExpCompAck = 1 where Table B2.8 forbids it
+        FF_R6_RESP_DIFFERS,     // CopyBackWriteData packets with different Resp
+        FF_R12_CB_I_BE,         // CopyBackWriteData_I with a byte enabled
+        FF_R13_CB_COMP_FORBIDDEN, // Comp (no data) to a CopyBack with CAH = 0
+        FF_R14_SNP_FIELDS,      // RetToSrc / DoNotGoToSD the snoop may not carry
+        FF_R14_RSP_OPCODE,      // a response that does not answer this snoop
+        FF_R14_SECOND_RSP,      // a second answer (SnpResp after any answer, or data after a SnpResp)
+        FF_R14_MIXED,           // SnpRespData and SnpRespDataPtl packets mixed
+        FF_R14_DATAID,
+        FF_R14_DATAID_TWICE,
+        FF_R14_RESP_DIFFERS,
+        FF_R14_BE_NOT_FULL,     // SnpRespData with a byte not enabled
+        FF_R14_NDERR_NOT_I,     // NDERR with a cache state other than I
         FF_N_REASONS
     } chi_ff_reason_e;
 
@@ -82,8 +104,8 @@ package chi_flow_fsm_pkg;
         chi_order_e      order;
         bit              exp_comp_ack;
         bit              allow_retry;
-        bit              excl;
-        bit              do_dwt;
+        bit              excl;          // Excl (CAH for a CopyBack: B13.10.27, B13.10.28)
+        bit              do_dwt;        // DoDWT (only a Home's WriteNoSnp to an SN; else SnpAttr)
         bit              device;        // MemAttr Device
         bit              from_home;     // an HN-to-SN request (else RN-to-HN)
         bit [3:0]        ids_expected;  // DataIDs for Addr/Size on this link (B2.9.4)
@@ -125,6 +147,7 @@ package chi_flow_fsm_pkg;
         bit              resp_set;
         bit [3:0]        n_dat, n_nderr, n_cancel, n_dsr_ok;
         bit              sep_nderr, seen_ok, seen_exok, seen_nderr;
+        bit              cah;           // a CopyBack's CAH
         bit              retried;       // ended by RetryAck
         bit              done;          // completed
         chi_ft_shape_e   shape;         // the shape taken (RN-side, done)
@@ -140,9 +163,19 @@ package chi_flow_fsm_pkg;
             s.why[FF_R3_REQ_OPCODE] = 1'b1;
             return s;
         end
+        // B13.10.28: on a CopyBack the Excl bit is CAH. B13.10.24: DoDWT is
+        // the SnpAttr bit except on a Home's write to a Subordinate.
+        if (s.cls == CHI_FT_COPYBACK) begin
+            s.cah   = r.excl;
+            s.r.excl = 1'b0;
+        end
+        if (!(r.from_home && s.cls == CHI_FT_WRITE)) s.r.do_dwt = 1'b0;
         if (!chi_ft_order_ok(r.opcode, r.order, r.from_home)) s.why[FF_R10_ORDER] = 1'b1;
         if (r.from_home && !chi_ft_to_sn_ok(r.opcode))         s.why[FF_R3_NOT_TO_SN] = 1'b1;
-        if (r.excl && !chi_ft_excl_ok(r.opcode))               s.why[FF_R3_EXCL] = 1'b1;
+        if (s.r.excl && !chi_ft_excl_ok(r.opcode))             s.why[FF_R3_EXCL] = 1'b1;
+        // B2.7.3 Table B2.8. A CopyBack's CompAck follows the Home's choice.
+        if (!r.exp_comp_ack && chi_ft_ack_required(r.opcode))  s.why[FF_R7_ACK_REQUIRED] = 1'b1;
+        if (r.exp_comp_ack && chi_ft_ack_forbidden(r.opcode))  s.why[FF_R7_ACK_FORBIDDEN] = 1'b1;
         // B2.7.3: a Home does not send a Subordinate CompAck.
         if (r.from_home && r.exp_comp_ack)                     s.why[FF_R7_HOME_ACK] = 1'b1;
         return s;
@@ -238,18 +271,33 @@ package chi_flow_fsm_pkg;
                 s.got_dbid = 1'b1;
                 s.dbid_src = m.src;
                 s.dbid     = m.dbid;
-                s.dwt      = !s.r.from_home && !m.from_tgt;
+                s.dwt      = s.cls == CHI_FT_WRITE && !s.r.from_home && !m.from_tgt;
                 if (op == CHI_RSP_COMP_DBID_RESP) begin
+                    if (s.got_comp) s.why[FF_R3_SECOND_COMP] = 1'b1;
                     s.got_comp = 1'b1;
                     s.comb     = 1'b1;
                 end
                 if (s.dwt && !chi_ft_dwt_ok(s.r.order, s.r.exp_comp_ack)) s.why[FF_R13_DWT_FORBIDDEN] = 1'b1;
-                // B2.3.2.1: CompAck to the Home, TxnID = the DBID it gave.
-                if (!s.dwt) s = ff_arm(s, m.src, m.dbid);
+                // B2.3.2.1: CompAck to the Home, TxnID = the DBID it gave. A
+                // CopyBack given CompDBIDResp sends data, not CompAck (B2.3.2.3).
+                if (!s.dwt && s.cls == CHI_FT_WRITE) s = ff_arm(s, m.src, m.dbid);
             end
             CHI_RSP_COMP: begin
                 if (s.got_comp) s.why[FF_R3_SECOND_COMP] = 1'b1;
                 s.got_comp = 1'b1;
+                // B2.5.2: a Dataless request's CompAck goes to the Comp's
+                // sender with TxnID = its DBID.
+                if (s.cls == CHI_FT_DATALESS) s = ff_arm(s, m.src, m.dbid);
+                // B2.3.2.3: a CopyBack given Comp sends CompAck, whatever
+                // ExpCompAck says; Table B2.13: only with CAH = 1.
+                if (s.cls == CHI_FT_COPYBACK) begin
+                    if (!chi_ft_cb_comp_ok(s.r.opcode, s.cah)) s.why[FF_R13_CB_COMP_FORBIDDEN] = 1'b1;
+                    if (!s.ack_armed) begin
+                        s.ack_armed = 1'b1;
+                        s.ack_tgt   = m.src;
+                        s.ack_txn   = m.dbid;
+                    end
+                end
             end
             default: ;
         endcase
@@ -295,10 +343,19 @@ package chi_flow_fsm_pkg;
             s = ff_resperr(s, m.resp_err, chi_ft_resperr_dat_ok(s.r.opcode, op, m.resp_err), 1'b0);
             // R12
             if (|(m.be & ~s.r.window)) s.why[FF_R12_BE_OUTSIDE] = 1'b1;
+            // B4.7.3: one CopyBackWriteData Resp for the whole line.
+            if (s.cls == CHI_FT_COPYBACK) begin
+                if (s.resp_set && m.resp != s.resp) s.why[FF_R6_RESP_DIFFERS] = 1'b1;
+                s.resp     = m.resp;
+                s.resp_set = 1'b1;
+            end
             if (cancel) begin
                 if (!chi_ft_cancel_ok(s.r.opcode, by_home)) s.why[FF_R12_CANCEL_NOT_PERMITTED] = 1'b1;
                 if (s.r.device) s.why[FF_R12_CANCEL_DEVICE] = 1'b1;
                 if (|m.be)      s.why[FF_R12_CANCEL_BE]     = 1'b1;
+            end else if (s.cls == CHI_FT_COPYBACK && m.resp == 3'd0) begin
+                // B2.9.3.1: CopyBackWriteData_I enables no byte.
+                if (|m.be) s.why[FF_R12_CB_I_BE] = 1'b1;
             end else if (chi_ft_full_be(s.r.opcode)) begin
                 if (|(m.cov & s.r.window & ~m.be)) s.why[FF_R12_BE_NOT_FULL] = 1'b1;
             end
@@ -312,11 +369,18 @@ package chi_flow_fsm_pkg;
     // ---- completion -------------------------------------------------------------------
     function automatic bit chi_ff_complete(chi_ff_state_t s);
         bit c;
-        if (s.cls == CHI_FT_READ)
-            c = s.ids_seen == s.r.ids_expected && (s.got_compdata || s.got_rsp_sep) &&
-                (s.r.order == CHI_ORDER_NONE || s.got_receipt || s.got_rsp_sep);
-        else
-            c = s.got_dbid && s.got_comp && s.ids_seen == s.r.ids_expected;
+        case (s.cls)
+            CHI_FT_READ:
+                c = s.ids_seen == s.r.ids_expected && (s.got_compdata || s.got_rsp_sep) &&
+                    (s.r.order == CHI_ORDER_NONE || s.got_receipt || s.got_rsp_sep);
+            CHI_FT_DATALESS:
+                c = s.got_comp;
+            // B2.3.2.3: CompDBIDResp and the data, or Comp and CompAck.
+            CHI_FT_COPYBACK:
+                return s.got_comp && (s.comb ? s.ids_seen == s.r.ids_expected : s.got_ack);
+            default:
+                c = s.got_dbid && s.got_comp && s.ids_seen == s.r.ids_expected;
+        endcase
         return c && (!s.r.exp_comp_ack || s.got_ack);
     endfunction
 
@@ -338,6 +402,77 @@ package chi_flow_fsm_pkg;
         if (s.got_rsp_sep && !chi_ft_sep_ok(s.r.order, s.r.exp_comp_ack)) s.why[FF_R13_SEP_FORBIDDEN] = 1'b1;
         // B6.3.1: an Exclusive read that passes does not use DMT.
         if (s.dmt && s.seen_exok) s.why[FF_R13_DMT_EXCL_PASS] = 1'b1;
+        return s;
+    endfunction
+
+    // ---- snoops (R14) -------------------------------------------------------------
+    // The snoop, as the automaton needs it.
+    typedef struct packed {
+        chi_snp_opcode_e opcode;
+        bit              ret_to_src;
+        bit              dngsd;         // DoNotGoToSD
+        bit [3:0]        ids_expected;  // DataIDs of a whole line on this link (B2.9.4)
+    } chi_fs_snp_t;
+
+    typedef struct packed {
+        chi_fs_snp_t     q;
+        bit              got_rsp;       // a SnpResp
+        bit              got_dat;       // SnpRespData* packets
+        bit              ptl;           // ... SnpRespDataPtl
+        bit [3:0]        ids_seen;
+        bit [2:0]        resp;
+        bit              resp_set;
+        bit              done;
+        chi_ff_why_t     why;
+    } chi_fs_state_t;
+
+    function automatic chi_fs_state_t chi_fs_start(chi_fs_snp_t q);
+        chi_fs_state_t s = '0;
+        s.q = q;
+        // B4.9 (RetToSrc), B13.10.36 (DoNotGoToSD).
+        if (!chi_coh_snp_fields_ok(q.opcode, q.ret_to_src, q.dngsd)) s.why[FF_R14_SNP_FIELDS] = 1'b1;
+        return s;
+    endfunction
+
+    // One SnpResp, or SnpRespData / SnpRespDataPtl packets for the whole
+    // line with one Resp (B4.3, B4.5.2, B2.9.4); RespErr per Table B9.15; an
+    // NDERR reports state I (B9.1.3); SnpRespData enables every byte
+    // (B2.9.3.3). Any other answer (a forwarding response) is R14.
+    function automatic chi_fs_state_t chi_fs_step(chi_fs_state_t s, chi_ff_msg_t m);
+        s.why = '0;
+        if (s.done) begin
+            s.why[FF_R2_AFTER_END] = 1'b1;
+            return s;
+        end
+        if (m.is_dat) begin
+            if (!chi_ft_snp_dat_ok(s.q.opcode, m.dat_op)) begin
+                s.why[FF_R14_RSP_OPCODE] = 1'b1;
+                return s;
+            end
+            if (s.got_rsp) s.why[FF_R14_SECOND_RSP] = 1'b1;
+            if (s.got_dat && s.ptl != (m.dat_op == CHI_DAT_SNP_RESP_DATA_PTL)) s.why[FF_R14_MIXED] = 1'b1;
+            if (!s.q.ids_expected[m.data_id]) s.why[FF_R14_DATAID] = 1'b1;
+            else if (s.ids_seen[m.data_id])   s.why[FF_R14_DATAID_TWICE] = 1'b1;
+            if (s.resp_set && m.resp != s.resp) s.why[FF_R14_RESP_DIFFERS] = 1'b1;
+            if (!chi_ft_snp_resperr_dat_ok(m.dat_op, m.resp_err)) s.why[FF_R11_NOT_PERMITTED] = 1'b1;
+            if (chi_ft_snp_full_be(m.dat_op) && |(m.cov & ~m.be)) s.why[FF_R14_BE_NOT_FULL] = 1'b1;
+            s.got_dat  = 1'b1;
+            s.ptl      = m.dat_op == CHI_DAT_SNP_RESP_DATA_PTL;
+            s.ids_seen[m.data_id] = 1'b1;
+            s.resp     = m.resp;
+            s.resp_set = 1'b1;
+            s.done     = s.ids_seen == s.q.ids_expected;
+        end else begin
+            if (!chi_ft_snp_rsp_ok(s.q.opcode, m.rsp_op)) begin
+                s.why[FF_R14_RSP_OPCODE] = 1'b1;
+                return s;
+            end
+            if (s.got_dat) s.why[FF_R14_SECOND_RSP] = 1'b1;
+            if (!chi_ft_snp_resperr_rsp_ok(m.rsp_op, m.resp_err)) s.why[FF_R11_NOT_PERMITTED] = 1'b1;
+            if (m.resp_err == CHI_RESPERR_NDERR && m.resp != 3'd0) s.why[FF_R14_NDERR_NOT_I] = 1'b1;
+            s.got_rsp = 1'b1;
+            s.done    = 1'b1;
+        end
         return s;
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */

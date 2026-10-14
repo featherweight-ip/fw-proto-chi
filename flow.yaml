@@ -57,16 +57,19 @@ package:
       top: [chi_lint_top]
       waivers: lint-waivers.yaml
 
-  # The checked-in src/gen/chi_flow_tables_pkg.sv is exactly what
-  # tables/gen_flow_tables.py makes from tables/chi_flows.yaml (design §9 F3).
-  # After editing the yaml: python3 tables/gen_flow_tables.py
+  # The checked-in src/gen/chi_flow_tables_pkg.sv and chi_coh_rules_pkg.sv
+  # are exactly what tables/gen_flow_tables.py and tables/gen_coh_rules.py
+  # make from tables/chi_flows.yaml and tables/chi_coh_rules.yaml (design §9
+  # F3). After editing a yaml, rerun its generator.
   - name: gen-tables-check
     uptodate: false
     shell: bash
-    run: python3 "${{ rootdir }}/tables/gen_flow_tables.py" --check
+    run: |
+      python3 "${{ rootdir }}/tables/gen_flow_tables.py" --check &&
+      python3 "${{ rootdir }}/tables/gen_coh_rules.py" --check
 
   - root: tables-check
-    desc: The generated flow tables are up to date with tables/chi_flows.yaml
+    desc: The generated flow tables and coherence rules are up to date with tables/*.yaml
     needs: [gen-tables-check]
 
   # Formal (tests/formal/flow.yaml): BMC, k-induction, cover, teeth.
@@ -86,16 +89,16 @@ package:
     desc: Credit sizing -- smallest receive DEPTH that sustains one flit per cycle
     needs: [formal.sizing]
 
-  # Transaction-level proofs of the flow automaton (design §9 F4,
+  # Transaction-level proofs of the flow and snoop automata (design §9 F4,
   # docs/tl-formal-findings.md): fw-hdl's formal SVUnit flow over every
-  # request and every 8-message sequence, plus covers. ~10 s.
+  # request and every 8-message sequence, plus covers. ~3 min.
   - name: fv-tl-run
     uptodate: false
     shell: bash
     run: python3 "${{ rootdir }}/tests/formal_tl/run.py" -o "$TASK_RUNDIR"
 
   - root: fv-tl
-    desc: Transaction-level proofs of the flow automaton (properties and covers)
+    desc: Transaction-level proofs of the flow and snoop automata and the Home (properties and covers)
     needs: [fv-tl-run]
 
   # Every suite in every view: `dfm run tests --tests l1_basic --views tlm`.

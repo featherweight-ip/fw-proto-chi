@@ -1,7 +1,12 @@
 // Transaction-level flow checker (design §6.4): subscribes to chi_mon_if and
 // follows every transaction on every link, from request to completion.
 // Covers the subset P2 implements (ReadNoSnp/ReadOnce, WriteNoSnp*,
-// WriteUnique*, DMT, DWT, retry, CompAck, WriteDataCancel, RespErr).
+// WriteUnique*, DMT, DWT, retry, CompAck, WriteDataCancel, RespErr) and the
+// first-cut coherent subset (K.05): ReadClean/ReadShared/ReadUnique,
+// CleanUnique, MakeUnique, Evict, CleanShared, CleanInvalid, MakeInvalid,
+// WriteBackFull/WriteCleanFull/WriteEvictFull, and the non-forwarding snoops
+// with their responses. Which cache states the messages may report is not a
+// flow rule: chi_coh_rules_pkg holds it, for checkers that know the states.
 //
 // The spec-derived parts -- which messages a request may carry, the Order
 // rules, when DMT/DWT/separate responses are forbidden, the permitted
@@ -14,7 +19,8 @@
 // to, TxnID reuse (R1), P-credits (R8), quiescence (R9), and reporting.
 //
 // Rules (IHI0050H):
-//   R1  a requester never has two outstanding requests with one TxnID;
+//   R1  a requester never has two outstanding requests with one TxnID, nor
+//       a Home two outstanding snoops with one TxnID on a link;
 //       except that a Home may reuse the TxnID of a DMT ReadNoSnp to a
 //       Subordinate once it has the ReadReceipt (B2.4.2, Table B2.6): the
 //       Subordinate's data still goes to the requester, matched by
@@ -31,33 +37,55 @@
 //       TxnID = DBID, one packet per expected DataID
 //   R7  CompAck only when ExpCompAck, only once permitted (B2.3.1.2: after
 //       CompData, or RespSepData [+ DataSepResp if ordered]; B2.3.2.1: after
-//       a DBID or Comp), to the Home with TxnID = DBID; never from a Home
-//       to a Subordinate, so its requests have ExpCompAck = 0 (B2.7.3)
+//       a DBID or Comp; B2.3.5: after Comp), to the Home with TxnID = DBID;
+//       never from a Home to a Subordinate, so its requests have
+//       ExpCompAck = 0 (B2.7.3); ExpCompAck set where Table B2.8 requires
+//       it and clear where it forbids it. A CopyBack sends CompAck after a
+//       Comp whatever its ExpCompAck, and never after CompDBIDResp (B2.3.2.3)
 //   R8  RetryAck only when AllowRetry = 1, and before any response or
 //       data that accepted the request (B2.10, B2.7.5.1); a request with
 //       AllowRetry = 0 needs a granted, unused P-credit of its PCrdType
 //       (B2.10); RetryAck and PCrdGrant carry RespErr and Resp zero (B4.5.4)
-//   R9  at the end, no transaction is open and no P-credit is unused
+//   R9  at the end, no transaction or snoop is open and no P-credit is
+//       unused
 //   R10 Order is permitted for the request and the link (table)
 //   R11 RespErr: permitted per message (table); EXOK only with Excl
 //       (B6.3.1); NDERR in all read data packets or none; RespSepData NDERR
 //       means DataSepResp NDERR; no OK with EXOK, no EXOK with NDERR among
 //       the result-carrying messages (B9.1.2, B9.1.4)
 //   R12 write data: no BE outside the window; every BE in the window for a
-//       Full write; WriteDataCancel only where permitted (table), not to
-//       Device memory, with BE all 0, and for the whole message
+//       Full write (a CopyBack's included); WriteDataCancel only where
+//       permitted (table), not to Device memory, with BE all 0, and for the
+//       whole message; CopyBackWriteData_I with BE all 0 (B2.9.3.1)
 //   R13 the flow shape is permitted for the request (DMT, DWT, separate
 //       responses; table); a read takes one shape, CompData or separate
 //       responses (B2.3.1.2); under DoDWT the DBIDResp goes to ReturnNID;
 //       an Exclusive read uses no separate responses, and no DMT if it
-//       passes (B6.3.1)
+//       passes (B6.3.1); a CopyBack with CAH = 0 is not answered by Comp
+//       (B2.3.2.3, Table B2.13)
+//   R14 a snoop (non-forwarding, table) carries RetToSrc and DoNotGoToSD as
+//       B4.9 and B13.10.36 permit; it is answered once: one SnpResp, or
+//       SnpRespData / SnpRespDataPtl (not both) for every DataID of the line,
+//       one Resp, no data for SnpMakeInvalid (table); SnpRespData enables
+//       every byte (B2.9.3.3); an NDERR reports state I (B9.1.3). Its
+//       RespErr is R11 (Table B9.15)
 // A violation is counted and printed; tests read n_errors. Every completed
 // RN-side transaction is classified into a flow shape (coverage).
+//
+// Unchecked: a request whose opcode has no flow-table entry, a snoop the
+// table does not cover (forwarding, stash, DVM), and the forwarding snoop
+// responses are outside the subset. They are counted in n_unchecked (per
+// opcode in unchecked_hits), not failed, and the messages of an unchecked transaction -- found by its
+// requester TxnID, its data target, and any DBID it is given -- are counted
+// with it instead of failing R2. P-credits (R8, R9) still apply to an
+// unchecked request. A test that must judge everything requires
+// n_unchecked == 0.
 class chi_flow_check extends fw_component implements chi_mon_if;
     fw_export #(chi_mon_if) in;
     chi_link_cfg            cfg;            // Data_Width of the links checked
     int unsigned            n_errors;
     int unsigned            n_txns_done;
+    int unsigned            n_snps_done;
     string                  last_error;
     string                  last_rule;
     int unsigned            rule_hits[string];  // violations per rule
@@ -65,6 +93,9 @@ class chi_flow_check extends fw_component implements chi_mon_if;
     // how many of them were retried first.
     int unsigned            shape_hits[CHI_FT_N_SHAPES];
     int unsigned            n_retried;
+    // Messages outside the checked subset, in total and per "CH Opcode".
+    int unsigned            n_unchecked;
+    int unsigned            unchecked_hits[string];
 
     // One tracked transaction: where it lives, and its automaton.
     typedef struct {
@@ -86,6 +117,8 @@ class chi_flow_check extends fw_component implements chi_mon_if;
     local bit      m_retried[string];       // (link, requester, TxnID) was retried
     local bit      m_was_retried[string];   // key -> its request had been retried
     local int unsigned m_n_retired;         // DMT reads moved off their TxnID (R1)
+    local bit      m_unk[string];           // (link, node, TxnID) of an unchecked transaction
+    local chi_fs_state_t m_snp[string];     // open snoops by (link, Home, TxnID)
 
     function new(string name, fw_component parent, chi_link_cfg cfg = null);
         super.new(name, parent);
@@ -111,6 +144,12 @@ class chi_flow_check extends fw_component implements chi_mon_if;
     static function string rule_of(chi_ff_reason_e w);
         case (w)
             FF_R2_AFTER_END: return "R2";
+            FF_R6_RESP_DIFFERS: return "R6";
+            FF_R7_ACK_REQUIRED, FF_R7_ACK_FORBIDDEN: return "R7";
+            FF_R12_CB_I_BE: return "R12";
+            FF_R13_CB_COMP_FORBIDDEN: return "R13";
+            FF_R14_SNP_FIELDS, FF_R14_RSP_OPCODE, FF_R14_SECOND_RSP, FF_R14_MIXED, FF_R14_DATAID,
+            FF_R14_DATAID_TWICE, FF_R14_RESP_DIFFERS, FF_R14_BE_NOT_FULL, FF_R14_NDERR_NOT_I: return "R14";
             FF_R3_REQ_OPCODE, FF_R3_RSP_CLASS, FF_R3_DAT_CLASS, FF_R3_SECOND_COMP,
             FF_R3_NOT_TO_SN, FF_R3_EXCL: return "R3";
             FF_R4_RECEIPT_ORDER0, FF_R4_SECOND_RECEIPT: return "R4";
@@ -130,11 +169,15 @@ class chi_flow_check extends fw_component implements chi_mon_if;
 
     // Report each violation the automaton found in its last call.
     local function void report(txn_t t, chi_msg m, string key);
+        report_why(t.ff.why, m, key, t.req.opcode.name());
+    endfunction
+
+    local function void report_why(chi_ff_why_t why, chi_msg m, string key, string what);
         chi_ff_reason_e w;
-        if (t.ff.why == '0) return;
+        if (why == '0) return;
         w = w.first();
         for (int i = 0; i < FF_N_REASONS; i++) begin
-            if (t.ff.why[w]) err(rule_of(w), m, $sformatf("%s (%s, %s)", w.name(), key, t.req.opcode.name()));
+            if (why[w]) err(rule_of(w), m, $sformatf("%s (%s, %s)", w.name(), key, what));
             w = w.next();
         end
     endfunction
@@ -144,8 +187,59 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             CHI_CH_REQ: on_req(m);
             CHI_CH_RSP: on_rsp(m);
             CHI_CH_DAT: on_dat(m);
-            default:    err("R3", m, "snoop traffic is outside the checked subset");
+            default:    on_snp(m);
         endcase
+    endfunction
+
+    // Count message m as outside the checked subset.
+    local function void unchecked(chi_msg m);
+        string k;
+        case (m.ch)
+            CHI_CH_REQ: k = {"REQ ", m.req.opcode.name()};
+            CHI_CH_RSP: k = {"RSP ", m.rsp.opcode.name()};
+            CHI_CH_DAT: k = {"DAT ", m.dat.opcode.name()};
+            default:    k = {"SNP ", m.snp.opcode.name()};
+        endcase
+        n_unchecked++;
+        unchecked_hits[k] = unchecked_hits.exists(k) ? unchecked_hits[k] + 1 : 1;
+    endfunction
+
+    // ---- snoops ---------------------------------------------------------------------
+    // The snoopee answers to (SrcID, TxnID) of the snoop. A snoop always
+    // concerns a whole line (B4.3), so its data has every DataID of a line.
+    local function void on_snp(chi_msg m);
+        string       key = k3(m.link, m.snp.src_id, m.snp.txn_id);
+        chi_fs_snp_t q;
+        logic [1:0]  ids[$];
+        if (!chi_ft_snp_known(m.snp.opcode)) begin
+            unchecked(m);
+            m_unk[key] = 1;
+            return;
+        end
+        if (m_snp.exists(key)) begin
+            err("R1", m, "snoop TxnID already outstanding for this Home");
+            return;
+        end
+        if (m_unk.exists(key)) m_unk.delete(key);
+        q.opcode     = m.snp.opcode;
+        q.ret_to_src = m.snp.ret_to_src;
+        q.dngsd      = m.snp.do_not_go_to_sd;
+        chi_data_ids(ids, '0, 3'd6, cfg.data_w);
+        q.ids_expected = '0;
+        foreach (ids[i]) q.ids_expected[ids[i]] = 1'b1;
+        m_snp[key] = chi_fs_start(q);
+        report_why(m_snp[key].why, m, key, m.snp.opcode.name());
+    endfunction
+
+    // Step snoop `key` with a response or data packet.
+    local function void snp_step(string key, chi_msg m);
+        chi_fs_state_t s = chi_fs_step(m_snp[key], msg_of(m));
+        report_why(s.why, m, key, s.q.opcode.name());
+        if (s.done) begin
+            m_snp.delete(key);
+            n_snps_done++;
+        end else
+            m_snp[key] = s;
     endfunction
 
     // ---- requests -----------------------------------------------------------------
@@ -157,21 +251,25 @@ class chi_flow_check extends fw_component implements chi_mon_if;
         logic [1:0] ids[$];
 
         if (r.opcode == CHI_REQ_PCRD_RETURN) return;
-        if (chi_ft_class(r.opcode) == CHI_FT_NONE) begin
-            err("R3", m, "request opcode outside the checked subset");
-            return;
-        end
         if (m_txn.exists(key) && released_by_receipt(m_txn[key])) retire(key);
         if (m_txn.exists(key)) begin
             err("R1", m, "TxnID already outstanding for this requester");
             return;
         end
+        if (m_unk.exists(key)) m_unk.delete(key);
         if (!r.allow_retry) begin
             string ck = $sformatf("%s/%0d/%0d", m.link, r.src_id, r.pcrd_type);
             if (!m_pcrd.exists(ck) || m_pcrd[ck] <= 0)
                 err("R8", m, "AllowRetry=0 without a granted P-credit of its type");
             else
                 m_pcrd[ck]--;
+        end
+        if (chi_ft_class(r.opcode) == CHI_FT_NONE) begin
+            unchecked(m);
+            m_unk[key] = 1;
+            if (m.dir == CHI_DIR_DOWN)
+                m_unk[k3(m.link, r.rnid.return_nid, r.rtxn.return_txn_id)] = 1;
+            return;
         end
         fr.opcode       = r.opcode;
         fr.order        = r.order;
@@ -201,8 +299,11 @@ class chi_flow_check extends fw_component implements chi_mon_if;
         m_was_retried[key] = m_retried.exists(key);
         if (m_retried.exists(key)) m_retried.delete(key);
         m_txn[key] = t;
-        if (t.ff.cls == CHI_FT_READ) m_by_data[k3(m.link, t.data_tgt, t.data_txn)] = key;
-        if (t.ff.cls == CHI_FT_WRITE && r.sattr.do_dwt)
+        // Data to the requester's TxnID: a read's, or a wrong-class packet to
+        // a Dataless request or CopyBack (R3; write data goes to the DBID).
+        if (t.ff.cls inside {CHI_FT_READ, CHI_FT_DATALESS, CHI_FT_COPYBACK})
+            m_by_data[k3(m.link, t.data_tgt, t.data_txn)] = key;
+        if (t.ff.cls == CHI_FT_WRITE && t.ff.r.do_dwt)
             m_by_dwt[k3(m.link, r.rnid.return_nid, r.rtxn.return_txn_id)] = key;
     endfunction
 
@@ -231,8 +332,16 @@ class chi_flow_check extends fw_component implements chi_mon_if;
 
     // The automaton's view of a message of transaction t.
     local function chi_ff_msg_t ff_msg(txn_t t, chi_msg m, bit via_dwt);
+        chi_ff_msg_t f = msg_of(m);
+        f.via_dwt  = via_dwt;
+        f.from_tgt = (f.src == t.req.tgt_id);
+        f.from_src = (f.src == t.req.src_id);
+        return f;
+    endfunction
+
+    // A response or data message as the automata see it (no transaction).
+    local function chi_ff_msg_t msg_of(chi_msg m);
         chi_ff_msg_t f = '0;
-        f.via_dwt = via_dwt;
         if (m.ch == CHI_CH_DAT) begin
             chi_dat_flit_t d   = m.dat;
             int unsigned   off = chi_beat_offset(d.data_id);
@@ -256,8 +365,6 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             f.src      = s.src_id;
             f.dbid     = s.db.dbid;
         end
-        f.from_tgt = (f.src == t.req.tgt_id);
-        f.from_src = (f.src == t.req.src_id);
         return f;
     endfunction
 
@@ -298,13 +405,20 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             m_pcrd[ck]++;
             return;
         end
+        // A forwarding response answers a forwarding snoop (unchecked); to a
+        // covered snoop it is the wrong answer (R14).
+        if (s.opcode inside {CHI_RSP_SNP_RESP, CHI_RSP_SNP_RESP_FWDED}) begin
+            key = k3(m.link, s.tgt_id, s.txn_id);
+            if (m_snp.exists(key))     snp_step(key, m);
+            else if (m_unk.exists(key)) unchecked(m);
+            else err("R2", m, "snoop response for no outstanding snoop");
+            return;
+        end
         if (s.opcode == CHI_RSP_COMP_ACK) begin
             string ak = k3(m.link, s.tgt_id, s.txn_id);
-            if (!m_by_ack.exists(ak)) begin
-                err("R7", m, "CompAck that no transaction expects (yet)");
-                return;
-            end
-            step(m_by_ack[ak], m);
+            if (m_by_ack.exists(ak)) step(m_by_ack[ak], m);
+            else if (m_unk.exists(ak)) unchecked(m);
+            else err("R7", m, "CompAck that no transaction expects (yet)");
             return;
         end
         key = k3(m.link, s.tgt_id, s.txn_id);
@@ -312,9 +426,20 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             step(key, m);
         end else if (m_by_dwt.exists(key)) begin
             step(m_by_dwt[key], m, 1);
+        end else if (m_unk.exists(key)) begin
+            unchecked(m);
+            unk_dbid(m.link, s.src_id, s.opcode, s.db.dbid);
         end else begin
             err("R2", m, "response for no outstanding transaction");
         end
+    endfunction
+
+    // An unchecked transaction given a DBID: its CompAck and write data come
+    // back to (giver, DBID).
+    local function void unk_dbid(string link, chi_nodeid_t src, chi_rsp_opcode_e op, chi_txnid_t dbid);
+        if (op inside {CHI_RSP_COMP, CHI_RSP_COMP_DBID_RESP, CHI_RSP_DBID_RESP,
+                       CHI_RSP_DBID_RESP_ORD, CHI_RSP_RESP_SEP_DATA})
+            m_unk[k3(link, src, dbid)] = 1;
     endfunction
 
     // ---- data --------------------------------------------------------------------
@@ -325,11 +450,22 @@ class chi_flow_check extends fw_component implements chi_mon_if;
         // Find the transaction by where the packet goes, not by its opcode,
         // so a packet of the wrong class is reported as such (R3). Read data
         // goes to (data target, TxnID), write data to (DBID-giver, DBID).
-        if (rd_hit && wr_hit)
+        // Snoop data goes to (Home, snoop TxnID): found by its opcode, since
+        // a Home's snoop TxnIDs and DBIDs are separate spaces.
+        if (d.opcode inside {CHI_DAT_SNP_RESP_DATA, CHI_DAT_SNP_RESP_DATA_PTL,
+                             CHI_DAT_SNP_RESP_DATA_FWDED}) begin
+            if (m_snp.exists(dk))       snp_step(dk, m);
+            else if (m_unk.exists(dk)) unchecked(m);
+            else err("R2", m, "snoop data for no outstanding snoop");
+        end else if (rd_hit && wr_hit)
             step(chi_ft_dat_ok(CHI_FT_READ, d.opcode) ? m_by_data[dk] : m_by_dbid[dk], m);
         else if (rd_hit || wr_hit)
             step(rd_hit ? m_by_data[dk] : m_by_dbid[dk], m);
-        else if (chi_ft_dat_ok(CHI_FT_WRITE, d.opcode))
+        else if (m_unk.exists(dk)) begin
+            unchecked(m);
+            // CompData names the Home and DBID its CompAck goes to.
+            if (d.opcode == CHI_DAT_COMP_DATA) m_unk[k3(m.link, d.hnid.home_nid, d.dbid)] = 1;
+        end else if (chi_ft_dat_ok(CHI_FT_WRITE, d.opcode) || chi_ft_dat_ok(CHI_FT_COPYBACK, d.opcode))
             err("R6", m, "write data before (or without) a DBID from its target");
         else
             err("R2", m, "data for no outstanding transaction");
@@ -361,6 +497,13 @@ class chi_flow_check extends fw_component implements chi_mon_if;
             last_error = $sformatf("R9: transaction %s (%s) never completed", k, m_txn[k].req.opcode.name());
             $display("%0t chi_flow_check: %s", $time, last_error);
         end
+        foreach (m_snp[k]) begin
+            n++;
+            n_errors++;
+            last_rule  = "R9";
+            last_error = $sformatf("R9: snoop %s (%s) never answered", k, m_snp[k].q.opcode.name());
+            $display("%0t chi_flow_check: %s", $time, last_error);
+        end
         foreach (m_pcrd[k]) if (m_pcrd[k] != 0) begin
             n++;
             n_errors++;
@@ -371,7 +514,7 @@ class chi_flow_check extends fw_component implements chi_mon_if;
         return n;
     endfunction
 
-    function int unsigned n_open(); return m_txn.size(); endfunction
+    function int unsigned n_open(); return m_txn.size() + m_snp.size(); endfunction
 
     // Goal shapes (chi_ft_shape_goal) not yet seen, by name.
     function void shapes_missing(ref string names[$]);
@@ -399,6 +542,7 @@ class chi_flow_check extends fw_component implements chi_mon_if;
     function void reset();
         m_txn.delete(); m_by_data.delete(); m_by_dbid.delete(); m_by_ack.delete();
         m_by_dwt.delete(); m_pcrd.delete(); m_retried.delete(); m_was_retried.delete();
+        m_unk.delete(); n_unchecked = 0; unchecked_hits.delete(); m_snp.delete(); n_snps_done = 0;
         n_errors = 0; n_txns_done = 0; last_error = ""; last_rule = ""; rule_hits.delete();
         foreach (shape_hits[i]) shape_hits[i] = 0;
         n_retried = 0;

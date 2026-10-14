@@ -74,6 +74,7 @@ sv_build_units = [
     # types, generated tables, flow automaton and Home plan
     os.path.join(_src, "types", "chi_types_pkg.sv"),
     os.path.join(_src, "gen", "chi_flow_tables_pkg.sv"),
+    os.path.join(_src, "gen", "chi_coh_rules_pkg.sv"),
     os.path.join(_src, "flow", "chi_flow_fsm_pkg.sv"),
     os.path.join(_src, "flow", "chi_home_plan_pkg.sv"),
     # class layer

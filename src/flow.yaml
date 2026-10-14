@@ -12,14 +12,16 @@ fragment:
       incdirs: [.]
 
   # The flow tables (design §9 F3): generated from tables/chi_flows.yaml by
-  # tables/gen_flow_tables.py, checked in. Synthesizable, fw-hdl-free.
+  # tables/gen_flow_tables.py, and the coherence rules, from
+  # tables/chi_coh_rules.yaml by tables/gen_coh_rules.py; checked in.
+  # Synthesizable, fw-hdl-free.
   - export: flow-tables
     uses: std.FileSet
     needs: [types]
     with:
       type: systemVerilogSource
       base: gen
-      include: [chi_flow_tables_pkg.sv]
+      include: [chi_flow_tables_pkg.sv, chi_coh_rules_pkg.sv]
 
   # The per-transaction flow automaton (design §9 F4) and the test Home's
   # choices: pure functions over the tables, used by chi_flow_check and

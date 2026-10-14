@@ -1,0 +1,336 @@
+# CHI coherence rules as data (design §9 F3; fw-ic-chi design §5): what the
+# spec PERMITS a caching Requester (RN-F) to do, for the first-cut coherent
+# subset (fw-ic-chi design §4) on IHI0050 Issue H:
+#   - which states a request may be issued from (B4.7);
+#   - the completion a request may get, and the state it leaves the line in
+#     (B4.7.1 Table B4.38, B4.7.2 Table B4.43, B4.7.3 Table B4.44);
+#   - the response a snoopee may give, and the state it leaves the line in
+#     (B4.8.1 Tables B4.46-B4.49), and the snoop fields a Home must set;
+#   - the snoops a Home may send for each request (B4.4);
+#   - the state changes a cache may make silently (B4.6).
+# What a particular RN-F or Home CHOOSES among these is not here: that is the
+# implementation's plan functions, checked against these rules by proof.
+#
+# Rows are transcribed from the spec tables; read the spec for the meaning.
+# MTE is deferred (kit design §10), so the TagOp != Transfer / != Fetch
+# variants of Table B4.38 are the ones transcribed. Exclusive variants are P4.
+#
+# tables/gen_coh_rules.py turns this into src/gen/chi_coh_rules_pkg.sv.
+# Regenerate after an edit; `dfm run tables-check` fails if the two disagree.
+
+# ---- cache states (B4.1) ----------------------------------------------------
+states: [I, SC, UC, UCE, UD, UDP, SD]
+
+# ---- response encodings (B4.5) ----------------------------------------------
+# name -> [kind, Resp[2:0]]. Kinds: comp (Comp, RSP), comp_data (CompData,
+# DAT), data_sep_resp (DataSepResp, DAT), cb_data (CopyBackWriteData, DAT),
+# comp_ack (CompAck on a CopyBack, RSP), snp_resp (SnpResp, RSP),
+# snp_resp_data (SnpRespData, DAT), snp_resp_data_ptl (SnpRespDataPtl, DAT).
+# `means` is the cache-state column of the same tables: the states the
+# response may report. The generator checks every snoopee row's expected
+# final state against it (two parts of the spec, cross-checked).
+responses:
+  # Table B4.28 (Dataless completion)
+  Comp_I:              {kind: comp, resp: 0b000}
+  Comp_SC:             {kind: comp, resp: 0b001}
+  Comp_UC:             {kind: comp, resp: 0b010}
+  Comp_UD_PD:          {kind: comp, resp: 0b110}
+  # Table B4.27 (Read completion)
+  CompData_I:          {kind: comp_data, resp: 0b000}
+  CompData_SC:         {kind: comp_data, resp: 0b001}
+  CompData_UC:         {kind: comp_data, resp: 0b010}
+  CompData_UD_PD:      {kind: comp_data, resp: 0b110}
+  CompData_SD_PD:      {kind: comp_data, resp: 0b111}
+  DataSepResp_SC:      {kind: data_sep_resp, resp: 0b001}
+  DataSepResp_UC:      {kind: data_sep_resp, resp: 0b010}
+  DataSepResp_UD_PD:   {kind: data_sep_resp, resp: 0b110}
+  # Table B4.30 (WriteData) and Table B4.35 (CompAck on a CopyBack)
+  CopyBackWriteData_I:     {kind: cb_data, resp: 0b000}
+  CopyBackWriteData_SC:    {kind: cb_data, resp: 0b001}
+  CopyBackWriteData_UC:    {kind: cb_data, resp: 0b010}
+  CopyBackWriteData_UD_PD: {kind: cb_data, resp: 0b110}
+  CopyBackWriteData_SD_PD: {kind: cb_data, resp: 0b111}
+  CompAck_I:           {kind: comp_ack, resp: 0b000}
+  CompAck_SC:          {kind: comp_ack, resp: 0b001}
+  CompAck_UC:          {kind: comp_ack, resp: 0b010}
+  CompAck_UD_PD:       {kind: comp_ack, resp: 0b110}
+  CompAck_SD_PD:       {kind: comp_ack, resp: 0b111}
+  # Table B4.31 (snoop response without data)
+  SnpResp_I:           {kind: snp_resp, resp: 0b000, means: [I]}
+  SnpResp_SC:          {kind: snp_resp, resp: 0b001, means: [SC, I]}
+  SnpResp_UC:          {kind: snp_resp, resp: 0b010, means: [UC, UCE, SC, I]}
+  SnpResp_UD:          {kind: snp_resp, resp: 0b010, means: [UD]}
+  SnpResp_SD:          {kind: snp_resp, resp: 0b011, means: [SD]}
+  # Table B4.33 (snoop response with data)
+  SnpRespData_I:       {kind: snp_resp_data, resp: 0b000, means: [I]}
+  SnpRespData_UC:      {kind: snp_resp_data, resp: 0b010, means: [UC, UD]}
+  SnpRespData_UD:      {kind: snp_resp_data, resp: 0b010, means: [UC, UD]}
+  SnpRespData_SC:      {kind: snp_resp_data, resp: 0b001, means: [SC]}
+  SnpRespData_SD:      {kind: snp_resp_data, resp: 0b011, means: [SD]}
+  SnpRespData_I_PD:    {kind: snp_resp_data, resp: 0b100, means: [I]}
+  SnpRespData_UC_PD:   {kind: snp_resp_data, resp: 0b110, means: [UC]}
+  SnpRespData_SC_PD:   {kind: snp_resp_data, resp: 0b101, means: [SC]}
+  SnpRespDataPtl_I_PD: {kind: snp_resp_data_ptl, resp: 0b100, means: [I]}
+  SnpRespDataPtl_UD:   {kind: snp_resp_data_ptl, resp: 0b010, means: [UDP]}
+
+# ---- requests: issue states and completions (B4.7) --------------------------
+# issue:     states the request may be sent from: `expected` and `permitted`
+#            columns (B4.7.2's note: CleanInvalid, MakeInvalid and Evict are
+#            sent from I only; the line goes to I first).
+# rows:      `at` is the line's state when the completion arrives (a snoop
+#            may have changed it since issue, B4.11.1); `final` the state the
+#            completion leaves it in (`same`: no change); `comp` the combined
+#            completions, `sep` the DataSepResp of separate responses.
+requests:
+  # Table B4.38 (Read)
+  READ_NO_SNP:
+    issue: {expected: [I]}
+    rows:
+      - {at: [I], final: I, comp: [CompData_UC, CompData_I], sep: [DataSepResp_UC]}
+  READ_ONCE:
+    issue: {expected: [I]}
+    rows:
+      - {at: [I], final: I, comp: [CompData_UC, CompData_I], sep: [DataSepResp_UC]}
+  READ_CLEAN:                         # TagOp != Transfer
+    issue: {expected: [I, UCE]}
+    rows:
+      - {at: [I],   final: SC, comp: [CompData_SC], sep: [DataSepResp_SC]}
+      - {at: [I],   final: UC, comp: [CompData_UC], sep: [DataSepResp_UC]}
+      - {at: [UCE], final: UC, comp: [CompData_SC], sep: [DataSepResp_SC]}
+      - {at: [UCE], final: UC, comp: [CompData_UC], sep: [DataSepResp_UC]}
+  READ_SHARED:
+    issue: {expected: [I, UCE]}
+    rows:
+      - {at: [I, UCE], final: SC, comp: [CompData_SC],    sep: [DataSepResp_SC]}
+      - {at: [I, UCE], final: UC, comp: [CompData_UC],    sep: [DataSepResp_UC]}
+      - {at: [I, UCE], final: SD, comp: [CompData_SD_PD], sep: []}
+      - {at: [I, UCE], final: UD, comp: [CompData_UD_PD], sep: [DataSepResp_UD_PD]}
+  READ_UNIQUE:                        # TagOp != Fetch
+    issue: {expected: [I, SC, SD], permitted: [UC, UCE, UD, UDP]}
+    rows:
+      - {at: [I, SC, UC, UCE], final: UC, comp: [CompData_UC],    sep: [DataSepResp_UC]}
+      - {at: [I, SC, UC, UCE], final: UD, comp: [CompData_UD_PD], sep: [DataSepResp_UD_PD]}
+      - {at: [SD, UD, UDP],    final: UD, comp: [CompData_UC],    sep: [DataSepResp_UC]}
+      - {at: [SD, UD, UDP],    final: UD, comp: [CompData_UD_PD], sep: [DataSepResp_UD_PD]}
+  # Table B4.43 (Dataless)
+  CLEAN_UNIQUE:
+    issue: {expected: [I, SC, SD], permitted: [UC, UCE, UD]}
+    rows:
+      - {at: [I, UC, UCE], final: UCE, comp: [Comp_UC]}
+      - {at: [SC, UC],     final: UC,  comp: [Comp_UC]}
+      - {at: [SD, UD],     final: UD,  comp: [Comp_UC]}
+  MAKE_UNIQUE:
+    issue: {expected: [I, SC, SD], permitted: [UC, UCE]}
+    rows:
+      - {at: [I, SC, SD, UC, UCE], final: UD, comp: [Comp_UC]}
+  EVICT:
+    issue: {expected: [I]}
+    rows:
+      - {at: [I], final: I, comp: [Comp_I]}
+  CLEAN_SHARED:
+    issue: {expected: [I, SC, UC]}
+    rows:
+      - {at: [I, SC, UC], final: same, comp: [Comp_UC, Comp_SC, Comp_I]}
+  CLEAN_INVALID:
+    issue: {expected: [I]}
+    rows:
+      - {at: [I], final: I, comp: [Comp_I]}
+  MAKE_INVALID:
+    issue: {expected: [I]}
+    rows:
+      - {at: [I], final: I, comp: [Comp_I]}
+  # Table B4.44 (Write, Non-CopyBack): the line is I throughout.
+  WRITE_NO_SNP_FULL:  {issue: {expected: [I]}, rows: []}
+  WRITE_NO_SNP_PTL:   {issue: {expected: [I]}, rows: []}
+  WRITE_UNIQUE_FULL:  {issue: {expected: [I]}, rows: []}
+  WRITE_UNIQUE_PTL:   {issue: {expected: [I]}, rows: []}
+
+# ---- CopyBack writes (B4.7.3 Table B4.44) -----------------------------------
+# rows: `before` is the line's state when the WriteData or CompAck is sent
+# (a snoop may have changed it, footnote a); `final` the state after;
+# `data` the CopyBackWriteData answering CompDBIDResp, `ack` the CompAck
+# answering Comp (the Home declined the data, footnote b).
+# B4.11.1: from UC or SC (after a snoop) the RN-F may send no valid data,
+# with state I in the response; the generator adds that to every UC / SC row
+# (the table already lists it for WriteCleanFull).
+copyback:
+  WRITE_BACK_FULL:
+    issue: [UD, SD]
+    rows:
+      - {before: UD, final: I, data: [CopyBackWriteData_UD_PD], ack: [CompAck_UD_PD]}
+      - {before: UC, final: I, data: [CopyBackWriteData_UC],    ack: [CompAck_UC]}
+      - {before: SD, final: I, data: [CopyBackWriteData_SD_PD], ack: [CompAck_SD_PD]}
+      - {before: SC, final: I, data: [CopyBackWriteData_SC],    ack: [CompAck_SC]}
+      - {before: I,  final: I, data: [CopyBackWriteData_I],     ack: [CompAck_I]}
+  WRITE_CLEAN_FULL:
+    issue: [UD, SD]
+    rows:
+      - {before: UD, final: UC, data: [CopyBackWriteData_UD_PD], ack: [CompAck_UD_PD]}
+      - {before: UC, final: UC, data: [CopyBackWriteData_UC, CopyBackWriteData_I], ack: [CompAck_UC, CompAck_I]}
+      - {before: SD, final: SC, data: [CopyBackWriteData_SD_PD], ack: [CompAck_SD_PD]}
+      - {before: SC, final: SC, data: [CopyBackWriteData_SC, CopyBackWriteData_I], ack: [CompAck_SC, CompAck_I]}
+      - {before: I,  final: I,  data: [CopyBackWriteData_I],     ack: [CompAck_I]}
+  WRITE_EVICT_FULL:
+    issue: [UC]
+    rows:
+      - {before: UC, final: I, data: [CopyBackWriteData_UC], ack: [CompAck_UC]}
+      - {before: SC, final: I, data: [CopyBackWriteData_SC], ack: [CompAck_SC]}
+      - {before: I,  final: I, data: [CopyBackWriteData_I],  ack: [CompAck_I]}
+copyback_no_data_from: [UC, SC]
+
+# ---- snoopee (B4.8.1 Tables B4.46-B4.49) ------------------------------------
+# Each row: `at` the line's state when the snoop is processed; `final` the
+# final expected state, `also` the other permitted final states; `ret` the
+# RetToSrc the row applies to (X: either); `rsp` the permitted responses.
+# `dngsd: true` marks a row not permitted when DoNotGoToSD is set (Table
+# B4.47 footnote b, B4.10). A RetToSrc with no row (1 on SnpCleanShared,
+# SnpCleanInvalid, SnpMakeInvalid: B4.9) has no permitted response.
+snoops:
+  ONCE:                               # Table B4.46
+    - {at: I,   final: I,   ret: X, rsp: [SnpResp_I]}
+    - {at: UC,  final: UC,  also: [I, SC], ret: X, rsp: [SnpResp_UC, SnpRespData_UC]}
+    - {at: UC,  final: SC,  also: [I], ret: X, rsp: [SnpResp_SC, SnpRespData_SC]}
+    - {at: UC,  final: I,   ret: X, rsp: [SnpResp_I, SnpRespData_I]}
+    - {at: UCE, final: UCE, also: [I], ret: X, rsp: [SnpResp_UC]}
+    - {at: UCE, final: I,   ret: X, rsp: [SnpResp_I]}
+    - {at: UD,  final: UD,  also: [SD], ret: X, rsp: [SnpRespData_UD]}
+    - {at: UD,  final: SD,  ret: X, rsp: [SnpRespData_SD]}
+    - {at: UD,  final: SC,  also: [I], ret: X, rsp: [SnpRespData_SC_PD]}
+    - {at: UD,  final: I,   ret: X, rsp: [SnpRespData_I_PD]}
+    - {at: UDP, final: I,   ret: X, rsp: [SnpRespDataPtl_I_PD]}
+    - {at: UDP, final: UDP, ret: X, rsp: [SnpRespDataPtl_UD]}
+    - {at: SC,  final: SC,  also: [I], ret: 0, rsp: [SnpResp_SC]}
+    - {at: SC,  final: SC,  also: [I], ret: 1, rsp: [SnpRespData_SC, SnpResp_SC]}
+    - {at: SC,  final: I,   ret: 0, rsp: [SnpResp_I]}
+    - {at: SC,  final: I,   ret: 1, rsp: [SnpRespData_I]}
+    - {at: SD,  final: SD,  ret: X, rsp: [SnpRespData_SD]}
+    - {at: SD,  final: SC,  also: [I], ret: X, rsp: [SnpRespData_SC_PD]}
+    - {at: SD,  final: I,   ret: X, rsp: [SnpRespData_I_PD]}
+  CLEAN: &b4_47                       # Table B4.47 (SnpClean, SnpShared)
+    - {at: I,   final: I,   ret: X, rsp: [SnpResp_I]}
+    - {at: UC,  final: SC,  also: [I], ret: X, rsp: [SnpResp_SC, SnpRespData_SC]}
+    - {at: UC,  final: I,   ret: X, rsp: [SnpResp_I, SnpRespData_I]}
+    - {at: UCE, final: I,   ret: X, rsp: [SnpResp_I]}
+    - {at: UD,  final: SD,  ret: X, rsp: [SnpRespData_SD], dngsd: true}
+    - {at: UD,  final: SC,  also: [I], ret: X, rsp: [SnpRespData_SC_PD]}
+    - {at: UD,  final: I,   ret: X, rsp: [SnpRespData_I_PD]}
+    - {at: UDP, final: I,   ret: X, rsp: [SnpRespDataPtl_I_PD]}
+    - {at: SC,  final: SC,  also: [I], ret: 0, rsp: [SnpResp_SC]}
+    - {at: SC,  final: SC,  also: [I], ret: 1, rsp: [SnpRespData_SC, SnpResp_SC]}
+    - {at: SC,  final: I,   ret: 0, rsp: [SnpResp_I]}
+    - {at: SC,  final: I,   ret: 1, rsp: [SnpRespData_I]}
+    - {at: SD,  final: SD,  ret: X, rsp: [SnpRespData_SD], dngsd: true}
+    - {at: SD,  final: SC,  also: [I], ret: X, rsp: [SnpRespData_SC_PD]}
+    - {at: SD,  final: I,   ret: X, rsp: [SnpRespData_I_PD]}
+  SHARED: *b4_47
+  UNIQUE:                             # Table B4.48
+    - {at: I,   final: I, ret: X, rsp: [SnpResp_I]}
+    - {at: UC,  final: I, ret: X, rsp: [SnpResp_I, SnpRespData_I]}
+    - {at: UCE, final: I, ret: X, rsp: [SnpResp_I]}
+    - {at: UD,  final: I, ret: X, rsp: [SnpRespData_I_PD]}
+    - {at: UDP, final: I, ret: X, rsp: [SnpRespDataPtl_I_PD]}
+    - {at: SC,  final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: SC,  final: I, ret: 1, rsp: [SnpRespData_I]}
+    - {at: SD,  final: I, ret: X, rsp: [SnpRespData_I_PD]}
+  CLEAN_SHARED:                       # Table B4.49
+    - {at: I,   final: I,  ret: 0, rsp: [SnpResp_I]}
+    - {at: UC,  final: UC, also: [I, SC], ret: 0, rsp: [SnpResp_UC]}
+    - {at: UC,  final: SC, also: [I], ret: 0, rsp: [SnpResp_SC]}
+    - {at: UC,  final: I,  ret: 0, rsp: [SnpResp_I]}
+    - {at: UCE, final: I,  ret: 0, rsp: [SnpResp_I]}
+    - {at: UD,  final: UC, also: [I, SC], ret: 0, rsp: [SnpRespData_UC_PD]}
+    - {at: UD,  final: SC, also: [I], ret: 0, rsp: [SnpRespData_SC_PD]}
+    - {at: UD,  final: I,  ret: 0, rsp: [SnpRespData_I_PD]}
+    - {at: UDP, final: I,  ret: 0, rsp: [SnpRespDataPtl_I_PD]}
+    - {at: SC,  final: SC, also: [I], ret: 0, rsp: [SnpResp_SC]}
+    - {at: SC,  final: I,  ret: 0, rsp: [SnpResp_I]}
+    - {at: SD,  final: SC, also: [I], ret: 0, rsp: [SnpRespData_SC_PD]}
+    - {at: SD,  final: I,  ret: 0, rsp: [SnpRespData_I_PD]}
+  CLEAN_INVALID:                      # Table B4.49
+    - {at: I,   final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UC,  final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UCE, final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UD,  final: I, ret: 0, rsp: [SnpRespData_I_PD]}
+    - {at: UDP, final: I, ret: 0, rsp: [SnpRespDataPtl_I_PD]}
+    - {at: SC,  final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: SD,  final: I, ret: 0, rsp: [SnpRespData_I_PD]}
+  MAKE_INVALID:                       # Table B4.49
+    - {at: I,   final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UC,  final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UCE, final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UD,  final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: UDP, final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: SC,  final: I, ret: 0, rsp: [SnpResp_I]}
+    - {at: SD,  final: I, ret: 0, rsp: [SnpResp_I]}
+
+# ---- snoop fields a Home must set (B4.9, B13.10.36) -------------------------
+# RetToSrc must be 0 in these snoops (B4.9); any value in the others.
+# DoNotGoToSD must be 1 in these snoops (B13.10.36); any value in the others
+# (and a snoopee may ignore it on SnpOnce).
+snoop_fields:
+  ret_to_src_zero: [CLEAN_SHARED, CLEAN_INVALID, MAKE_INVALID]
+  do_not_go_to_sd_one: [UNIQUE, CLEAN_SHARED, CLEAN_INVALID, MAKE_INVALID]
+
+# ---- the snoops a Home may send (B4.4) ---------------------------------------
+# `invalidating`: the snoops that must leave the snoopee Invalid (B4.7.1.1.3).
+# B4.4.1: an invalidating snoop must reach every other cached copy; a
+# non-invalidating one must reach the Unique Dirty copy, if there is one.
+#
+# `home_snoops`: for each covered request, the non-forwarding snoops a Home may
+# send for it (B4.4.2 Table B4.26 and the substitution list after it):
+#   - a forwarding snoop may be replaced by its non-forwarding type, so
+#     SnpXFwd in Table B4.26 permits SnpX here (forwarding is not covered);
+#   - any invalidating snoop may be replaced by SnpUnique or SnpCleanInvalid;
+#   - ReadShared, ReadClean: SnpShared or SnpClean (SnpNotSharedDirty is
+#     not covered);
+#   - ReadOnce: any non-forwarding, non-invalidating snoop.
+# MTE is deferred, so a snoopee never holds Dirty tags and SnpMakeInvalid is
+# permitted for MakeUnique, MakeInvalid and WriteUniqueFull (B4.4.2). An empty
+# list means the request is not snooped. A Home may also send no snoop at all
+# when its snoop filter shows no copy needs one (B4.4.2); these lists say only
+# which snoop, not whether.
+#
+# `back_invalidate`: the snoops a Home may send on its own, with no request,
+# to evict a line from a snoop filter or interconnect cache (B4.4.2).
+invalidating: [UNIQUE, CLEAN_INVALID, MAKE_INVALID]
+
+home_snoops:
+  READ_NO_SNP:       [ONCE]                            # None or SnpOnceFwd
+  READ_ONCE:         [ONCE, CLEAN, SHARED, CLEAN_SHARED]
+  READ_CLEAN:        [CLEAN, SHARED]                   # SnpCleanFwd
+  READ_SHARED:       [SHARED, CLEAN]                   # SnpSharedFwd
+  READ_UNIQUE:       [UNIQUE, CLEAN_INVALID]           # SnpUniqueFwd
+  CLEAN_UNIQUE:      [CLEAN_INVALID, UNIQUE]
+  MAKE_UNIQUE:       [MAKE_INVALID, UNIQUE, CLEAN_INVALID]
+  EVICT:             []
+  CLEAN_SHARED:      [CLEAN_SHARED]
+  CLEAN_INVALID:     [CLEAN_INVALID, UNIQUE]
+  MAKE_INVALID:      [MAKE_INVALID, UNIQUE, CLEAN_INVALID]
+  WRITE_NO_SNP_FULL: []
+  WRITE_NO_SNP_PTL:  []
+  WRITE_UNIQUE_FULL: [MAKE_INVALID, UNIQUE, CLEAN_INVALID]
+  WRITE_UNIQUE_PTL:  [CLEAN_INVALID, UNIQUE]
+  WRITE_BACK_FULL:   []
+  WRITE_CLEAN_FULL:  []
+  WRITE_EVICT_FULL:  []
+
+back_invalidate: [UNIQUE, CLEAN_INVALID]
+
+# ---- silent transitions (B4.6 Tables B4.36, B4.37) --------------------------
+# A cache may change state without a transaction. `action` names why:
+# evict (cache eviction), share (local sharing), invalidate (cache
+# invalidate), store_full / store_partial (an internal store; a store that
+# fills a UDP line counts as store_full). UC -> UCE is never permitted.
+silent:
+  - {action: evict,         from: UC,  to: I}
+  - {action: evict,         from: UCE, to: I}
+  - {action: evict,         from: SC,  to: I}
+  - {action: share,         from: UC,  to: SC}
+  - {action: share,         from: UD,  to: SD}
+  - {action: invalidate,    from: UD,  to: I}
+  - {action: invalidate,    from: UDP, to: I}
+  - {action: store_full,    from: UC,  to: UD}
+  - {action: store_partial, from: UC,  to: UD}
+  - {action: store_partial, from: UCE, to: UDP}
+  - {action: store_full,    from: UCE, to: UD}
+  - {action: store_full,    from: UDP, to: UD}

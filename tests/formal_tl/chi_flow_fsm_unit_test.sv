@@ -54,6 +54,8 @@ module chi_flow_fsm_unit_test;
         bit any;            // a message was accepted (before this one)
         bit acc;            // an acceptance response or data (not RetryAck)
         bit receipt, rsd, dsr, compdata, ack, dbid, comp, exok;
+        bit plain_comp;     // a Comp (not CompDBIDResp)
+        bit cb_i_be;        // CopyBackWriteData_I with a byte enabled
         bit dmt, dwt;       // data / DBID from a node other than the target
         bit [3:0] ids;      // DataIDs delivered
         bit early_ack;      // CompAck before the read could be complete enough
@@ -69,12 +71,18 @@ module chi_flow_fsm_unit_test;
     // Observe message m of request r, given what was seen before.
     function automatic obs_t observe(obs_t o, chi_ff_req_t r, chi_ff_msg_t m);
         bit read = spec_is_read(r.opcode);
+        bit dl   = spec_is_dataless(r.opcode);
+        bit cb   = spec_is_copyback(r.opcode);
         if (m.is_dat) begin
             msg_e k;
             case (m.dat_op)
                 CHI_DAT_COMP_DATA:      begin k = M_COMP_DATA; o.compdata = 1; end
                 CHI_DAT_DATA_SEP_RESP:  begin k = M_DSR;       o.dsr = 1; end
                 CHI_DAT_WRITE_DATA_CANCEL: k = M_WDC;
+                CHI_DAT_COPY_BACK_WRITE_DATA: begin
+                    k = M_CBWD;
+                    if (m.resp == 3'd0 && |m.be) o.cb_i_be = 1;    // B2.9.3.1
+                end
                 default:                k = M_NCB;
             endcase
             if (!spec_resperr_ok(r.opcode, k, m.resp_err)) o.resperr_bad = 1;
@@ -97,9 +105,10 @@ module chi_flow_fsm_unit_test;
                 CHI_RSP_COMP_ACK: begin
                     o.ack = 1;
                     if (read && !o.compdata && !o.rsd) o.early_ack = 1;
+                    if ((dl || cb) && !o.plain_comp) o.early_ack = 1;    // B2.3.5, B2.3.2.3
                 end
                 CHI_RSP_COMP: begin
-                    o.comp = 1; o.acc = 1;
+                    o.comp = 1; o.acc = 1; o.plain_comp = 1;
                     if (!spec_resperr_ok(r.opcode, M_COMP, m.resp_err)) o.resperr_bad = 1;
                 end
                 CHI_RSP_COMP_DBID_RESP: begin
@@ -114,7 +123,9 @@ module chi_flow_fsm_unit_test;
             endcase
         end
         if (m.resp_err == CHI_RESPERR_EXOK) o.exok = 1;
-        if (m.is_dat ? !spec_dat_in_class(read, m.dat_op) : !spec_rsp_in_class(read, m.rsp_op))
+        if (cb ? (m.is_dat ? m.dat_op != CHI_DAT_COPY_BACK_WRITE_DATA : !spec_cb_rsp_ok(m.rsp_op)) :
+            dl ? (m.is_dat || !spec_dl_rsp_ok(m.rsp_op)) :
+            (m.is_dat ? !spec_dat_in_class(read, m.dat_op) : !spec_rsp_in_class(read, m.rsp_op)))
             o.foreign = 1;
         if (m.is_dat) o.dats[m.dat_op] = 1'b1;
         else          o.rsps[m.rsp_op] = 1'b1;
@@ -126,7 +137,11 @@ module chi_flow_fsm_unit_test;
     `define FF_REQ(r) \
         `FAIL_UNLESS(std::randomize(r) with { \
             r.opcode inside {CHI_REQ_READ_NO_SNP, CHI_REQ_READ_ONCE, CHI_REQ_WRITE_NO_SNP_FULL, \
-                             CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL}; \
+                             CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL, \
+                             CHI_REQ_READ_CLEAN, CHI_REQ_READ_SHARED, CHI_REQ_READ_UNIQUE, \
+                             CHI_REQ_CLEAN_UNIQUE, CHI_REQ_MAKE_UNIQUE, CHI_REQ_EVICT, \
+                             CHI_REQ_CLEAN_SHARED, CHI_REQ_CLEAN_INVALID, CHI_REQ_MAKE_INVALID, \
+                             CHI_REQ_WRITE_BACK_FULL, CHI_REQ_WRITE_CLEAN_FULL, CHI_REQ_WRITE_EVICT_FULL}; \
             r.ids_expected inside {4'b1111, 4'b0101, 4'b0001}; \
             r.window == '1; })
 
@@ -198,16 +213,45 @@ module chi_flow_fsm_unit_test;
 
     // ---- what the automaton accepts --------------------------------------------
     // A completed transaction the automaton passed got all its data, and its
-    // CompAck exactly when it asked for one (B2.3.1.2, B2.3.2.1, B2.9.4).
+    // CompAck exactly when it asked for one (B2.3.1.2, B2.3.2.1, B2.9.4,
+    // B2.3.5). A CopyBack moves its data after CompDBIDResp, or sends
+    // CompAck after Comp, whatever ExpCompAck says (B2.3.2.3).
     `SVTEST(accepted_is_complete)
         `FF_VARS
         repeat (`FW_SAMPLES) begin
             `FF_RUN
-            `FAIL_IF(clean && s.done && o.ids != r.ids_expected)
-            `FAIL_IF(clean && s.done && r.exp_comp_ack && !o.ack)
-            `FAIL_IF(clean && o.ack && !r.exp_comp_ack)
+            `FAIL_IF(clean && s.done && !spec_is_dataless(r.opcode) &&
+                     !(spec_is_copyback(r.opcode) && !o.dbid) && o.ids != r.ids_expected)
+            `FAIL_IF(clean && s.done && (spec_is_dataless(r.opcode) ||
+                                         spec_is_copyback(r.opcode) && !o.dbid) && o.ids != 0)
+            `FAIL_IF(clean && s.done && r.exp_comp_ack && !o.ack && !spec_is_copyback(r.opcode))
+            `FAIL_IF(clean && o.ack && !r.exp_comp_ack && !spec_is_copyback(r.opcode))
+            `FAIL_IF(clean && s.done && spec_is_copyback(r.opcode) && (o.dbid ? o.ack : !o.ack))
             `FAIL_IF(clean && s.done && spec_is_read(r.opcode) && !o.compdata && !o.rsd)
             `FAIL_IF(clean && s.done && spec_is_write(r.opcode) && !(o.dbid && o.comp))
+            `FAIL_IF(clean && s.done && (spec_is_dataless(r.opcode) || spec_is_copyback(r.opcode)) && !o.comp)
+        end
+    `SVTEST_END
+
+    // ExpCompAck as Table B2.8 requires or forbids (B2.7.3).
+    `SVTEST(accepted_ack_follows_table)
+        `FF_VARS
+        repeat (`FW_SAMPLES) begin
+            `FF_RUN
+            `FAIL_IF(clean && spec_ack_required(r.opcode) && !r.exp_comp_ack)
+            `FAIL_IF(clean && spec_ack_forbidden(r.opcode) && r.exp_comp_ack)
+        end
+    `SVTEST_END
+
+    // A CopyBack is answered by Comp only with CAH = 1 (Table B2.13; the
+    // request's Excl bit is its CAH, B13.10.28), and its CopyBackWriteData_I
+    // enables no byte (B2.9.3.1).
+    `SVTEST(accepted_copyback_rules)
+        `FF_VARS
+        repeat (`FW_SAMPLES) begin
+            `FF_RUN
+            `FAIL_IF(clean && spec_is_copyback(r.opcode) && o.plain_comp && !spec_cb_comp_ok(r.opcode, r.excl))
+            `FAIL_IF(clean && o.cb_i_be)
         end
     `SVTEST_END
 
@@ -263,7 +307,7 @@ module chi_flow_fsm_unit_test;
         `FF_VARS
         repeat (`FW_SAMPLES) begin
             `FF_RUN
-            `FAIL_IF(clean && r.excl && !spec_excl_ok(r.opcode))
+            `FAIL_IF(clean && r.excl && !spec_is_copyback(r.opcode) && !spec_excl_ok(r.opcode))
         end
     `SVTEST_END
 
@@ -364,6 +408,14 @@ module chi_flow_fsm_unit_test;
     `FF_COVER(rd_excl_pass_ordered, clean && s.done && !r.from_home && spec_is_read(r.opcode) &&
                                 r.excl && o.exok && o.receipt)
     `FF_COVER(wr_excl_pass,     clean && s.done && !r.from_home && spec_is_write(r.opcode) && o.exok)
+    // The coherent subset (K.05).
+    `FF_COVER(dl_comp,          clean && s.done && !r.from_home && s.shape == CHI_FT_DL_COMP)
+    `FF_COVER(dl_comp_ack,      clean && s.done && spec_is_dataless(r.opcode) && o.ack)
+    `FF_COVER(cb_data,          clean && s.done && !r.from_home && s.shape == CHI_FT_CB_DATA)
+    `FF_COVER(cb_no_data,       clean && s.done && !r.from_home && s.shape == CHI_FT_CB_NO_DATA)
+    `FF_COVER(cb_data_i,        clean && s.done && spec_is_copyback(r.opcode) && o.dbid && s.resp == 3'd0)
+    `FF_COVER(cb_retried,       clean && s.retried && spec_is_copyback(r.opcode))
+    `FF_COVER(coh_read_sep,     clean && s.done && spec_is_coh_read(r.opcode) && o.rsd && o.ack)
 
     // Every request, and every message a class carries in the tables, in a
     // clean transaction: what the automaton accepts is not narrower than the
@@ -380,6 +432,18 @@ module chi_flow_fsm_unit_test;
     `FF_COVER_REQ(write_no_snp_ptl,  CHI_REQ_WRITE_NO_SNP_PTL)
     `FF_COVER_REQ(write_unique_full, CHI_REQ_WRITE_UNIQUE_FULL)
     `FF_COVER_REQ(write_unique_ptl,  CHI_REQ_WRITE_UNIQUE_PTL)
+    `FF_COVER_REQ(read_clean,        CHI_REQ_READ_CLEAN)
+    `FF_COVER_REQ(read_shared,       CHI_REQ_READ_SHARED)
+    `FF_COVER_REQ(read_unique,       CHI_REQ_READ_UNIQUE)
+    `FF_COVER_REQ(clean_unique,      CHI_REQ_CLEAN_UNIQUE)
+    `FF_COVER_REQ(make_unique,       CHI_REQ_MAKE_UNIQUE)
+    `FF_COVER_REQ(evict,             CHI_REQ_EVICT)
+    `FF_COVER_REQ(clean_shared,      CHI_REQ_CLEAN_SHARED)
+    `FF_COVER_REQ(clean_invalid,     CHI_REQ_CLEAN_INVALID)
+    `FF_COVER_REQ(make_invalid,      CHI_REQ_MAKE_INVALID)
+    `FF_COVER_REQ(write_back_full,   CHI_REQ_WRITE_BACK_FULL)
+    `FF_COVER_REQ(write_clean_full,  CHI_REQ_WRITE_CLEAN_FULL)
+    `FF_COVER_REQ(write_evict_full,  CHI_REQ_WRITE_EVICT_FULL)
     `FF_COVER_RSP(rd_read_receipt,   1, CHI_RSP_READ_RECEIPT)
     `FF_COVER_RSP(rd_resp_sep_data,  1, CHI_RSP_RESP_SEP_DATA)
     `FF_COVER_RSP(rd_retry_ack,      1, CHI_RSP_RETRY_ACK)

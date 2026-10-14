@@ -28,9 +28,12 @@ MSG = [("is_dat", 1, None), ("rsp_op", 5, "RSP"), ("dat_op", 4, "DAT"),
        ("be", 64, None), ("cov", 64, None)]
 
 
+SNP = [("opcode", 5, "SNP"), ("ret_to_src", 1, None), ("dngsd", 1, None), ("ids_expected", 4, None)]
+
+
 def enums():
     names = {}
-    for m in re.finditer(r"CHI_(REQ|RSP|DAT|ORDER|RESPERR)_(\w+)\s*=\s*\d+'([hb])([0-9a-fA-F_]+)",
+    for m in re.finditer(r"CHI_(REQ|RSP|DAT|SNP|ORDER|RESPERR)_(\w+)\s*=\s*\d+'([hb])([0-9a-fA-F_]+)",
                          open(TYPES).read()):
         kind, name, base, digits = m.groups()
         v = int(digits.replace("_", ""), 16 if base == "h" else 2)
@@ -64,6 +67,11 @@ def show(path, names):
                          req["excl"], req["do_dwt"], req["device"],
                          "HN->SN" if req["from_home"] else "RN->HN",
                          format(req["ids_expected"], "04b")))
+            elif v["name"] == "q":
+                q = unpack(v["value"], SNP)
+                print("  snoop    %s RetToSrc=%d DoNotGoToSD=%d DataIDs=%s"
+                      % (names["SNP"].get(q["opcode"], hex(q["opcode"])), q["ret_to_src"],
+                         q["dngsd"], format(q["ids_expected"], "04b")))
             elif re.fullmatch(r"m\d+", v["name"]):
                 if v["value"] == 0:     # after the end of the transaction
                     continue

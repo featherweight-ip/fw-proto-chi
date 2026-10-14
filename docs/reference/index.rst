@@ -10,6 +10,7 @@ Unit                                       Contents                             
 =========================================  ==========================================  ==================
 :sv:package:`chi_types_pkg`                encodings, flit structs, link parameters    no
 :sv:package:`chi_flow_tables_pkg`          the flow tables (generated)                 no
+:sv:package:`chi_coh_rules_pkg`            the coherence rules (generated)             no
 :sv:package:`chi_flow_fsm_pkg`             the per-transaction flow automaton          no
 :sv:package:`chi_home_plan_pkg`            the test Home's choices                     no
 link cores, checkers, transactors          L0 RTL and the transactor interface         no

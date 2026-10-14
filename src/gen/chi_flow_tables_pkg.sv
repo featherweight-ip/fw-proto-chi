@@ -8,12 +8,14 @@ package chi_flow_tables_pkg;
     /* verilator lint_off UNUSEDSIGNAL */
     /* verilator lint_off UNUSEDPARAM */
 
-    // Transaction classes (B2.3.1.2, B2.3.2.1).
-    typedef enum bit [1:0] {CHI_FT_NONE, CHI_FT_READ, CHI_FT_WRITE} chi_ft_class_e;
+    // Transaction classes (B2.3.1.2, B2.3.2.1, B2.3.2.3, B2.3.5).
+    typedef enum bit [2:0] {CHI_FT_NONE, CHI_FT_READ, CHI_FT_WRITE, CHI_FT_DATALESS, CHI_FT_COPYBACK} chi_ft_class_e;
 
     function automatic chi_ft_class_e chi_ft_class(chi_req_opcode_e op);
-        if (op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_READ_ONCE}) return CHI_FT_READ;
+        if (op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_READ_ONCE, CHI_REQ_READ_CLEAN, CHI_REQ_READ_SHARED, CHI_REQ_READ_UNIQUE}) return CHI_FT_READ;
         if (op inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL}) return CHI_FT_WRITE;
+        if (op inside {CHI_REQ_CLEAN_UNIQUE, CHI_REQ_MAKE_UNIQUE, CHI_REQ_EVICT, CHI_REQ_CLEAN_SHARED, CHI_REQ_CLEAN_INVALID, CHI_REQ_MAKE_INVALID}) return CHI_FT_DATALESS;
+        if (op inside {CHI_REQ_WRITE_BACK_FULL, CHI_REQ_WRITE_CLEAN_FULL, CHI_REQ_WRITE_EVICT_FULL}) return CHI_FT_COPYBACK;
         return CHI_FT_NONE;
     endfunction
 
@@ -22,6 +24,8 @@ package chi_flow_tables_pkg;
         case (c)
             CHI_FT_READ: return op inside {CHI_RSP_READ_RECEIPT, CHI_RSP_RESP_SEP_DATA, CHI_RSP_RETRY_ACK, CHI_RSP_COMP_ACK};
             CHI_FT_WRITE: return op inside {CHI_RSP_DBID_RESP, CHI_RSP_DBID_RESP_ORD, CHI_RSP_COMP_DBID_RESP, CHI_RSP_COMP, CHI_RSP_RETRY_ACK, CHI_RSP_COMP_ACK};
+            CHI_FT_DATALESS: return op inside {CHI_RSP_COMP, CHI_RSP_RETRY_ACK, CHI_RSP_COMP_ACK};
+            CHI_FT_COPYBACK: return op inside {CHI_RSP_COMP_DBID_RESP, CHI_RSP_COMP, CHI_RSP_RETRY_ACK, CHI_RSP_COMP_ACK};
             default: return 1'b0;
         endcase
     endfunction
@@ -30,6 +34,8 @@ package chi_flow_tables_pkg;
         case (c)
             CHI_FT_READ: return op inside {CHI_DAT_COMP_DATA, CHI_DAT_DATA_SEP_RESP};
             CHI_FT_WRITE: return op inside {CHI_DAT_NON_COPY_BACK_WRITE_DATA, CHI_DAT_WRITE_DATA_CANCEL};
+            CHI_FT_DATALESS: return 1'b0;
+            CHI_FT_COPYBACK: return op inside {CHI_DAT_COPY_BACK_WRITE_DATA};
             default: return 1'b0;
         endcase
     endfunction
@@ -41,6 +47,21 @@ package chi_flow_tables_pkg;
         return from_home ? (ord inside {CHI_ORDER_NONE, CHI_ORDER_REQ_ACCEPTED, CHI_ORDER_REQ, CHI_ORDER_ENDPOINT}) : (ord inside {CHI_ORDER_NONE, CHI_ORDER_REQ, CHI_ORDER_ENDPOINT});
     endfunction
 
+    // ExpCompAck: B2.7.3 Table B2.8. A request that must set it, and one
+    // that must not.
+    function automatic bit chi_ft_ack_required(chi_req_opcode_e op);
+        return op inside {CHI_REQ_READ_CLEAN, CHI_REQ_READ_SHARED, CHI_REQ_READ_UNIQUE, CHI_REQ_CLEAN_UNIQUE, CHI_REQ_MAKE_UNIQUE};
+    endfunction
+    function automatic bit chi_ft_ack_forbidden(chi_req_opcode_e op);
+        return op inside {CHI_REQ_EVICT, CHI_REQ_CLEAN_SHARED, CHI_REQ_CLEAN_INVALID, CHI_REQ_MAKE_INVALID};
+    endfunction
+
+    // A Home may answer CopyBack op with Comp (no data) given the request's
+    // CAH (B2.3.2.3, B2.8.8.1 Table B2.13).
+    function automatic bit chi_ft_cb_comp_ok(chi_req_opcode_e op, bit cah);
+        return cah || !(op inside {CHI_REQ_WRITE_BACK_FULL, CHI_REQ_WRITE_CLEAN_FULL, CHI_REQ_WRITE_EVICT_FULL});
+    endfunction
+
     // Requests a Home may send to a Subordinate: Non-snoopable only
     // (B1.6, C3.2).
     function automatic bit chi_ft_to_sn_ok(chi_req_opcode_e op);
@@ -49,7 +70,7 @@ package chi_flow_tables_pkg;
 
     // Requests that may be Exclusive (B13.10.27).
     function automatic bit chi_ft_excl_ok(chi_req_opcode_e op);
-        return op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL};
+        return op inside {CHI_REQ_READ_NO_SNP, CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_READ_CLEAN, CHI_REQ_READ_SHARED, CHI_REQ_CLEAN_UNIQUE};
     endfunction
 
     // Flow-shape choices, and when the request's fields forbid them
@@ -72,9 +93,12 @@ package chi_flow_tables_pkg;
         CHI_FT_RD_DMT_SEP,   // B2.3.1.2 alt 4
         CHI_FT_WR_DBID_COMP,   // B2.3.2.1 alt 2a1/3a1
         CHI_FT_WR_COMPDBID,   // B2.3.2.1 alt 2a2/3a2
-        CHI_FT_WR_DWT    // B2.3.2.1 alt 1
+        CHI_FT_WR_DWT,   // B2.3.2.1 alt 1
+        CHI_FT_DL_COMP,   // B2.3.5 alt 1, 2
+        CHI_FT_CB_DATA,   // B2.3.2.3 alt 1b, 2
+        CHI_FT_CB_NO_DATA    // B2.3.2.3 alt 1a
     } chi_ft_shape_e;
-    localparam int CHI_FT_N_SHAPES = 7;
+    localparam int CHI_FT_N_SHAPES = 10;
 
     // The shapes the test Home can produce: the coverage goal.
     function automatic bit chi_ft_shape_goal(chi_ft_shape_e s);
@@ -91,6 +115,9 @@ package chi_flow_tables_pkg;
         if (c == CHI_FT_WRITE && dwt == 1'b0 && comb == 1'b0) return CHI_FT_WR_DBID_COMP;
         if (c == CHI_FT_WRITE && dwt == 1'b0 && comb == 1'b1) return CHI_FT_WR_COMPDBID;
         if (c == CHI_FT_WRITE && dwt == 1'b1 && comb == 1'b0) return CHI_FT_WR_DWT;
+        if (c == CHI_FT_DATALESS) return CHI_FT_DL_COMP;
+        if (c == CHI_FT_COPYBACK && comb == 1'b1) return CHI_FT_CB_DATA;
+        if (c == CHI_FT_COPYBACK && comb == 1'b0) return CHI_FT_CB_NO_DATA;
         return CHI_FT_RD_HOME_COMPDATA;
     endfunction
     function automatic bit chi_ft_shape_ok(chi_ft_class_e c, bit dmt, bit sep, bit dwt, bit comb);
@@ -100,20 +127,36 @@ package chi_flow_tables_pkg;
                (c == CHI_FT_READ && dmt == 1'b1 && sep == 1'b1) ||
                (c == CHI_FT_WRITE && dwt == 1'b0 && comb == 1'b0) ||
                (c == CHI_FT_WRITE && dwt == 1'b0 && comb == 1'b1) ||
-               (c == CHI_FT_WRITE && dwt == 1'b1 && comb == 1'b0);
+               (c == CHI_FT_WRITE && dwt == 1'b1 && comb == 1'b0) ||
+               (c == CHI_FT_DATALESS) ||
+               (c == CHI_FT_COPYBACK && comb == 1'b1) ||
+               (c == CHI_FT_COPYBACK && comb == 1'b0);
     endfunction
 
     // Permitted RespErr per (request, message): B9.1.4.1 Tables B9.2, B9.3;
-    // B9.1.4.3 Tables B9.7, B9.8. Anything not listed must be OK.
+    // B9.1.4.2 Table B9.5; B9.1.4.3 Tables B9.7, B9.8. Anything not listed
+    // must be OK.
     function automatic bit chi_ft_resperr_rsp_ok(chi_req_opcode_e r, chi_rsp_opcode_e op, chi_resperr_e e);
         if (e == CHI_RESPERR_OK) return 1'b1;
         case (r)
             CHI_REQ_READ_NO_SNP: return (op == CHI_RSP_RESP_SEP_DATA && (e inside {CHI_RESPERR_NDERR}));
             CHI_REQ_READ_ONCE: return (op == CHI_RSP_RESP_SEP_DATA && (e inside {CHI_RESPERR_NDERR}));
+            CHI_REQ_READ_CLEAN: return (op == CHI_RSP_RESP_SEP_DATA && (e inside {CHI_RESPERR_NDERR}));
+            CHI_REQ_READ_SHARED: return (op == CHI_RSP_RESP_SEP_DATA && (e inside {CHI_RESPERR_NDERR}));
+            CHI_REQ_READ_UNIQUE: return (op == CHI_RSP_RESP_SEP_DATA && (e inside {CHI_RESPERR_NDERR}));
+            CHI_REQ_CLEAN_UNIQUE: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_MAKE_UNIQUE: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_CLEAN_SHARED: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_CLEAN_INVALID: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_MAKE_INVALID: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_EVICT: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_NDERR}));
             CHI_REQ_WRITE_NO_SNP_FULL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
             CHI_REQ_WRITE_NO_SNP_PTL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
             CHI_REQ_WRITE_UNIQUE_FULL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
             CHI_REQ_WRITE_UNIQUE_PTL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_WRITE_BACK_FULL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_WRITE_CLEAN_FULL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_WRITE_EVICT_FULL: return (op == CHI_RSP_COMP && (e inside {CHI_RESPERR_NDERR})) || (op == CHI_RSP_COMP_DBID_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
             default: return 1'b0;
         endcase
     endfunction
@@ -122,20 +165,50 @@ package chi_flow_tables_pkg;
         case (r)
             CHI_REQ_READ_NO_SNP: return (op == CHI_DAT_COMP_DATA && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_DAT_DATA_SEP_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
             CHI_REQ_READ_ONCE: return (op == CHI_DAT_COMP_DATA && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_DAT_DATA_SEP_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_READ_CLEAN: return (op == CHI_DAT_COMP_DATA && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_DAT_DATA_SEP_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_READ_SHARED: return (op == CHI_DAT_COMP_DATA && (e inside {CHI_RESPERR_EXOK, CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_DAT_DATA_SEP_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
+            CHI_REQ_READ_UNIQUE: return (op == CHI_DAT_COMP_DATA && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR})) || (op == CHI_DAT_DATA_SEP_RESP && (e inside {CHI_RESPERR_DERR, CHI_RESPERR_NDERR}));
             CHI_REQ_WRITE_NO_SNP_FULL: return (op == CHI_DAT_NON_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR})) || (op == CHI_DAT_WRITE_DATA_CANCEL && (e inside {CHI_RESPERR_DERR}));
             CHI_REQ_WRITE_NO_SNP_PTL: return (op == CHI_DAT_NON_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR})) || (op == CHI_DAT_WRITE_DATA_CANCEL && (e inside {CHI_RESPERR_DERR}));
             CHI_REQ_WRITE_UNIQUE_FULL: return (op == CHI_DAT_NON_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR})) || (op == CHI_DAT_WRITE_DATA_CANCEL && (e inside {CHI_RESPERR_DERR}));
             CHI_REQ_WRITE_UNIQUE_PTL: return (op == CHI_DAT_NON_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR})) || (op == CHI_DAT_WRITE_DATA_CANCEL && (e inside {CHI_RESPERR_DERR}));
+            CHI_REQ_WRITE_BACK_FULL: return (op == CHI_DAT_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR}));
+            CHI_REQ_WRITE_CLEAN_FULL: return (op == CHI_DAT_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR}));
+            CHI_REQ_WRITE_EVICT_FULL: return (op == CHI_DAT_COPY_BACK_WRITE_DATA && (e inside {CHI_RESPERR_DERR}));
             default: return 1'b0;
         endcase
     endfunction
 
     // Write data: B2.9.3.1 (full BE), B13.10 WriteDataCancel.
     function automatic bit chi_ft_full_be(chi_req_opcode_e r);
-        return r inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_UNIQUE_FULL};
+        return r inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_BACK_FULL, CHI_REQ_WRITE_CLEAN_FULL, CHI_REQ_WRITE_EVICT_FULL};
     endfunction
     function automatic bit chi_ft_cancel_ok(chi_req_opcode_e r, bit from_home);
         return from_home ? (r inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_NO_SNP_PTL}) : (r inside {CHI_REQ_WRITE_NO_SNP_PTL, CHI_REQ_WRITE_UNIQUE_PTL});
+    endfunction
+
+    // Snoops (B4.3, B4.5.2): the non-forwarding snoops covered, and the
+    // responses that may answer each.
+    function automatic bit chi_ft_snp_known(chi_snp_opcode_e op);
+        return op inside {CHI_SNP_ONCE, CHI_SNP_CLEAN, CHI_SNP_SHARED, CHI_SNP_UNIQUE, CHI_SNP_CLEAN_SHARED, CHI_SNP_CLEAN_INVALID, CHI_SNP_MAKE_INVALID};
+    endfunction
+    function automatic bit chi_ft_snp_rsp_ok(chi_snp_opcode_e s, chi_rsp_opcode_e op);
+        return chi_ft_snp_known(s) && (op inside {CHI_RSP_SNP_RESP});
+    endfunction
+    // Table B9.15, B4.8.1 Table B4.49: no data for these.
+    function automatic bit chi_ft_snp_dat_ok(chi_snp_opcode_e s, chi_dat_opcode_e op);
+        return chi_ft_snp_known(s) && !(s inside {CHI_SNP_MAKE_INVALID}) && (op inside {CHI_DAT_SNP_RESP_DATA, CHI_DAT_SNP_RESP_DATA_PTL});
+    endfunction
+    // Table B9.15: permitted RespErr per snoop response.
+    function automatic bit chi_ft_snp_resperr_rsp_ok(chi_rsp_opcode_e op, chi_resperr_e e);
+        return (op == CHI_RSP_SNP_RESP && (e inside {CHI_RESPERR_OK, CHI_RESPERR_NDERR}));
+    endfunction
+    function automatic bit chi_ft_snp_resperr_dat_ok(chi_dat_opcode_e op, chi_resperr_e e);
+        return (op == CHI_DAT_SNP_RESP_DATA && (e inside {CHI_RESPERR_OK, CHI_RESPERR_DERR})) || (op == CHI_DAT_SNP_RESP_DATA_PTL && (e inside {CHI_RESPERR_OK, CHI_RESPERR_DERR}));
+    endfunction
+    // B2.9.3.3: every BE 1 in these snoop data responses.
+    function automatic bit chi_ft_snp_full_be(chi_dat_opcode_e op);
+        return op inside {CHI_DAT_SNP_RESP_DATA};
     endfunction
 
     /* verilator lint_on UNUSEDPARAM */

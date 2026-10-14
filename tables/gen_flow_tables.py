@@ -28,10 +28,13 @@ def rerr(x): return "CHI_RESPERR_" + x
 
 
 def inside(var, items):
+    if not items:
+        return "1'b0"       # an empty set: SV has no `inside {}`
     return "%s inside {%s}" % (var, ", ".join(items))
 
 
 def cls_name(c): return "CHI_FT_" + c.upper()
+def snp(x): return "CHI_SNP_" + x
 
 
 class TableError(Exception):
@@ -67,8 +70,16 @@ def gen(t):
     # ---- classes
     classes = t["classes"]
     names = ["CHI_FT_NONE"] + [cls_name(c) for c in classes]
-    w("    // Transaction classes (B2.3.1.2, B2.3.2.1).")
-    w("    typedef enum bit [1:0] {%s} chi_ft_class_e;" % ", ".join(names))
+    all_reqs = [r for d in classes.values() for r in d["requests"]]
+    if len(set(all_reqs)) != len(all_reqs):
+        raise TableError("classes: a request is in two classes")
+
+    def known(sect, lst):
+        for x in lst:
+            if x not in all_reqs:
+                raise TableError("%s: %s is in no class" % (sect, x))
+    w("    // Transaction classes (B2.3.1.2, B2.3.2.1, B2.3.2.3, B2.3.5).")
+    w("    typedef enum bit [%d:0] {%s} chi_ft_class_e;" % (max(1, (len(names) - 1).bit_length()) - 1, ", ".join(names)))
     w("")
     w("    function automatic chi_ft_class_e chi_ft_class(chi_req_opcode_e op);")
     for c, d in classes.items():
@@ -107,6 +118,36 @@ def gen(t):
     w("    endfunction")
     w("")
 
+    # ---- CompAck
+    ca = t["comp_ack"]
+    known("comp_ack.required", ca["required"])
+    known("comp_ack.forbidden", ca["forbidden"])
+    if set(ca["required"]) & set(ca["forbidden"]):
+        raise TableError("comp_ack: a request is both required and forbidden")
+    w("    // ExpCompAck: B2.7.3 Table B2.8. A request that must set it, and one")
+    w("    // that must not.")
+    w("    function automatic bit chi_ft_ack_required(chi_req_opcode_e op);")
+    w("        return %s;" % inside("op", [req(r) for r in ca["required"]]))
+    w("    endfunction")
+    w("    function automatic bit chi_ft_ack_forbidden(chi_req_opcode_e op);")
+    w("        return %s;" % inside("op", [req(r) for r in ca["forbidden"]]))
+    w("    endfunction")
+    w("")
+
+    # ---- CopyBack without data
+    cbc = t["copyback_comp_needs_cah"]
+    known("copyback_comp_needs_cah", cbc)
+    cb_reqs = classes.get("copyback", {}).get("requests", [])
+    for x in cbc:
+        if x not in cb_reqs:
+            raise TableError("copyback_comp_needs_cah: %s is not a CopyBack" % x)
+    w("    // A Home may answer CopyBack op with Comp (no data) given the request's")
+    w("    // CAH (B2.3.2.3, B2.8.8.1 Table B2.13).")
+    w("    function automatic bit chi_ft_cb_comp_ok(chi_req_opcode_e op, bit cah);")
+    w("        return cah || !(%s);" % inside("op", [req(r) for r in cbc]))
+    w("    endfunction")
+    w("")
+
     # ---- requests a Home may send to a Subordinate
     w("    // Requests a Home may send to a Subordinate: Non-snoopable only")
     w("    // (B1.6, C3.2).")
@@ -116,6 +157,8 @@ def gen(t):
     w("")
 
     # ---- Excl
+    known("exclusive", t["exclusive"])
+    known("to_subordinate", t["to_subordinate"])
     w("    // Requests that may be Exclusive (B13.10.27).")
     w("    function automatic bit chi_ft_excl_ok(chi_req_opcode_e op);")
     w("        return %s;" % inside("op", [req(r) for r in t["exclusive"]]))
@@ -189,8 +232,18 @@ def gen(t):
 
     # ---- resperr
     w("    // Permitted RespErr per (request, message): B9.1.4.1 Tables B9.2, B9.3;")
-    w("    // B9.1.4.3 Tables B9.7, B9.8. Anything not listed must be OK.")
+    w("    // B9.1.4.2 Table B9.5; B9.1.4.3 Tables B9.7, B9.8. Anything not listed")
+    w("    // must be OK.")
     rows = t["resperr"]
+    known("resperr", rows)
+    for rq, msgs in rows.items():
+        cl = [c for c, d in classes.items() if rq in d["requests"]][0]
+        for m in msgs:
+            if m not in classes[cl]["rsp"] + classes[cl]["dat"]:
+                raise TableError("resperr.%s: %s is not a message of its class" % (rq, m))
+            # B6.3.1: EXOK is the result of an Exclusive request.
+            if "EXOK" in msgs[m] and rq not in t["exclusive"]:
+                raise TableError("resperr.%s.%s: EXOK for a request that cannot be Exclusive" % (rq, m))
     for kind, conv, enum_t in (("rsp", rsp, "chi_rsp_opcode_e"), ("dat", dat, "chi_dat_opcode_e")):
         w("    function automatic bit chi_ft_resperr_%s_ok(chi_req_opcode_e r, %s op, chi_resperr_e e);" % (kind, enum_t))
         w("        if (e == CHI_RESPERR_OK) return 1'b1;")
@@ -219,6 +272,46 @@ def gen(t):
     w("        return from_home ? (%s) : (%s);"
       % (inside("r", [req(x) for x in wd["cancel"]["from_home"]]),
          inside("r", [req(x) for x in wd["cancel"]["from_requester"]])))
+    w("    endfunction")
+    w("")
+
+    # ---- snoops
+    sn = t["snoops"]
+    for x in sn["no_data"]:
+        if x not in sn["requests"]:
+            raise TableError("snoops.no_data: %s is not a covered snoop" % x)
+    for m in sn["resperr"]:
+        if m not in sn["rsp"] + sn["dat"]:
+            raise TableError("snoops.resperr: %s is not a snoop response" % m)
+    for m in sn["full_be"]:
+        if m not in sn["dat"]:
+            raise TableError("snoops.full_be: %s is not a snoop data response" % m)
+    w("    // Snoops (B4.3, B4.5.2): the non-forwarding snoops covered, and the")
+    w("    // responses that may answer each.")
+    w("    function automatic bit chi_ft_snp_known(chi_snp_opcode_e op);")
+    w("        return %s;" % inside("op", [snp(x) for x in sn["requests"]]))
+    w("    endfunction")
+    w("    function automatic bit chi_ft_snp_rsp_ok(chi_snp_opcode_e s, chi_rsp_opcode_e op);")
+    w("        return chi_ft_snp_known(s) && (%s);" % inside("op", [rsp(x) for x in sn["rsp"]]))
+    w("    endfunction")
+    w("    // Table B9.15, B4.8.1 Table B4.49: no data for these.")
+    w("    function automatic bit chi_ft_snp_dat_ok(chi_snp_opcode_e s, chi_dat_opcode_e op);")
+    nd = sn["no_data"]
+    w("        return chi_ft_snp_known(s) && !(%s) && (%s);"
+      % (inside("s", [snp(x) for x in nd]) if nd else "1'b0", inside("op", [dat(x) for x in sn["dat"]])))
+    w("    endfunction")
+    w("    // Table B9.15: permitted RespErr per snoop response.")
+    for kind, conv, enum_t in (("rsp", rsp, "chi_rsp_opcode_e"), ("dat", dat, "chi_dat_opcode_e")):
+        cells = []
+        for m, vals in sn["resperr"].items():
+            if m in sn[kind]:
+                cells.append("(op == %s && (%s))" % (conv(m), inside("e", [rerr(v) for v in vals])))
+        w("    function automatic bit chi_ft_snp_resperr_%s_ok(%s op, chi_resperr_e e);" % (kind, enum_t))
+        w("        return %s;" % (" || ".join(cells) if cells else "e == CHI_RESPERR_OK"))
+        w("    endfunction")
+    w("    // B2.9.3.3: every BE 1 in these snoop data responses.")
+    w("    function automatic bit chi_ft_snp_full_be(chi_dat_opcode_e op);")
+    w("        return %s;" % inside("op", [dat(x) for x in sn["full_be"]]))
     w("    endfunction")
     w("")
     w("    /* verilator lint_on UNUSEDPARAM */")

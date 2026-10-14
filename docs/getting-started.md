@@ -41,8 +41,8 @@ the verbs are the same as in every other project built that way.
 | `dfm run fv-cover` | reachability: link up, traffic, LCrdReturn, deactivation, re-activation | |
 | `dfm run fv-teeth` | planted-bug check: every mutant must be caught | |
 | `dfm run fv-sizing` | credit sizing: the smallest receive depth for full rate | |
-| `dfm run fv-tl` | transaction-level proofs of the flow automaton and the Home | ~3 min |
-| `python3 tables/table_teeth.py` | table-cell mutation: each mutant must fail an L2 suite | ~25 min |
+| `dfm run fv-tl` | transaction-level proofs of the flow and snoop automata and the Home | ~3 min |
+| `python3 tables/table_teeth.py` | table-cell mutation: each mutant must fail an L2 suite | ~50 min |
 | `ci/run.sh` | what CI runs (`CI_SKIP_BOOTSTRAP=1` reuses `packages/`) | |
 
 After editing `tables/chi_flows.yaml`, regenerate the checked-in package:

@@ -1,6 +1,11 @@
 # CHI transaction-flow rules as data (design §9 F3), for the subset this kit
 # implements: ReadNoSnp/ReadOnce and WriteNoSnp*/WriteUnique* between an
-# RN-I, a Home (HN-I) and an SN-I.
+# RN-I, a Home (HN-I) and an SN-I; and the first-cut coherent subset (K.05):
+# ReadClean/ReadShared/ReadUnique, the Dataless requests CleanUnique,
+# MakeUnique, Evict, CleanShared, CleanInvalid and MakeInvalid, the CopyBacks
+# WriteBackFull/WriteCleanFull/WriteEvictFull, and the non-forwarding snoops
+# with their responses. Exclusive coherent flows, forwarding snoops, DCT,
+# stashing and persistence are outside it.
 #
 # This file holds identifiers and permitted/forbidden combinations only. Each
 # section cites the part of IHI0050 Issue H it encodes; read the spec for the
@@ -13,15 +18,42 @@
 # ---- transaction classes ----------------------------------------------------
 # The messages a transaction of each class may carry, in either direction and
 # from any node (B2.3.1.2 Figure B2.2, B2.3.2.1 Figure B2.3, B2.10).
+# The coherent reads share the read flows (B2.3.1.1 Allocating Read); the
+# Dataless requests are B2.3.5 alternatives 1 and 2; the CopyBacks B2.3.2.3.
 classes:
   read:
-    requests: [READ_NO_SNP, READ_ONCE]
+    requests: [READ_NO_SNP, READ_ONCE, READ_CLEAN, READ_SHARED, READ_UNIQUE]
     rsp: [READ_RECEIPT, RESP_SEP_DATA, RETRY_ACK, COMP_ACK]
     dat: [COMP_DATA, DATA_SEP_RESP]
   write:
     requests: [WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL, WRITE_UNIQUE_FULL, WRITE_UNIQUE_PTL]
     rsp: [DBID_RESP, DBID_RESP_ORD, COMP_DBID_RESP, COMP, RETRY_ACK, COMP_ACK]
     dat: [NON_COPY_BACK_WRITE_DATA, WRITE_DATA_CANCEL]
+  dataless:
+    requests: [CLEAN_UNIQUE, MAKE_UNIQUE, EVICT, CLEAN_SHARED, CLEAN_INVALID, MAKE_INVALID]
+    rsp: [COMP, RETRY_ACK, COMP_ACK]
+    dat: []
+  copyback:
+    requests: [WRITE_BACK_FULL, WRITE_CLEAN_FULL, WRITE_EVICT_FULL]
+    rsp: [COMP_DBID_RESP, COMP, RETRY_ACK, COMP_ACK]
+    dat: [COPY_BACK_WRITE_DATA]
+
+# ---- CompAck ------------------------------------------------------------------
+# B2.7.3 Table B2.8 (RN-F column): the requests that must set ExpCompAck,
+# and those that must not. A CopyBack's CompAck ("H") follows the Home's
+# choice, not ExpCompAck: it is sent after a Comp, whatever ExpCompAck says,
+# and never after a CompDBIDResp (B2.3.2.3).
+comp_ack:
+  required: [READ_CLEAN, READ_SHARED, READ_UNIQUE, CLEAN_UNIQUE, MAKE_UNIQUE]
+  forbidden: [EVICT, CLEAN_SHARED, CLEAN_INVALID, MAKE_INVALID]
+
+# ---- CopyBack without data --------------------------------------------------
+# B2.3.2.3, B2.8.8.1 Table B2.13: a Home may answer these CopyBacks with Comp
+# (no data; the Requester then sends CompAck) only when the request has
+# CAH = 1; with CAH = 0 it must send CompDBIDResp. (WriteEvictOrEvict, which
+# may always get Comp, is not covered.) The request's Excl bit is its CAH
+# (B13.10.27, B13.10.28).
+copyback_comp_needs_cah: [WRITE_BACK_FULL, WRITE_CLEAN_FULL, WRITE_EVICT_FULL]
 
 # ---- Order field ------------------------------------------------------------
 # B2.7.5 Table B2.9 (HN-I to SN-I pair), B2.7.5.1 (which requests may set a
@@ -66,10 +98,13 @@ shapes:
   - {name: WR_DBID_COMP,     class: write, when: {dwt: 0, comb: 0}, ref: "B2.3.2.1 alt 2a1/3a1"}
   - {name: WR_COMPDBID,      class: write, when: {dwt: 0, comb: 1}, ref: "B2.3.2.1 alt 2a2/3a2"}
   - {name: WR_DWT,           class: write, when: {dwt: 1, comb: 0}, ref: "B2.3.2.1 alt 1"}
+  - {name: DL_COMP,          class: dataless, when: {}, ref: "B2.3.5 alt 1, 2", produced: false}
+  - {name: CB_DATA,          class: copyback, when: {comb: 1}, ref: "B2.3.2.3 alt 1b, 2", produced: false}
+  - {name: CB_NO_DATA,       class: copyback, when: {comb: 0}, ref: "B2.3.2.3 alt 1a", produced: false}
 
 # ---- RespErr ----------------------------------------------------------------
 # Permitted RespErr values per (request, message): B9.1.4.1 Tables B9.2 and
-# B9.3, B9.1.4.3 Tables B9.7 and B9.8. A message not listed for a request
+# B9.3, B9.1.4.2 Table B9.5, B9.1.4.3 Tables B9.7 and B9.8. A message not listed for a request
 # must carry OK. The cross-packet rules of B9.1.2 and B9.1.4.1 (NDERR in all
 # data packets or none; RespSepData NDERR implies DataSepResp NDERR; no OK
 # with EXOK; no EXOK with NDERR) are fixed in the checker.
@@ -82,6 +117,24 @@ resperr:
     COMP_DATA:      [OK, DERR, NDERR]
     DATA_SEP_RESP:  [OK, DERR, NDERR]
     RESP_SEP_DATA:  [OK, NDERR]
+  READ_CLEAN: &rcs
+    COMP_DATA:      [OK, EXOK, DERR, NDERR]
+    DATA_SEP_RESP:  [OK, DERR, NDERR]
+    RESP_SEP_DATA:  [OK, NDERR]
+  READ_SHARED: *rcs
+  READ_UNIQUE:
+    COMP_DATA:      [OK, DERR, NDERR]
+    DATA_SEP_RESP:  [OK, DERR, NDERR]
+    RESP_SEP_DATA:  [OK, NDERR]
+  CLEAN_UNIQUE:
+    COMP:           [OK, EXOK, DERR, NDERR]
+  MAKE_UNIQUE: &dl
+    COMP:           [OK, DERR, NDERR]
+  CLEAN_SHARED: *dl
+  CLEAN_INVALID: *dl
+  MAKE_INVALID: *dl
+  EVICT:
+    COMP:           [OK, NDERR]
   WRITE_NO_SNP_FULL: &wns
     COMP:           [OK, EXOK, DERR, NDERR]
     COMP_DBID_RESP: [OK, EXOK, DERR, NDERR]
@@ -94,13 +147,20 @@ resperr:
     NON_COPY_BACK_WRITE_DATA: [OK, DERR]
     WRITE_DATA_CANCEL:        [OK, DERR]
   WRITE_UNIQUE_PTL: *wu
+  WRITE_BACK_FULL: &cb
+    COMP:           [OK, NDERR]
+    COMP_DBID_RESP: [OK, DERR, NDERR]
+    COPY_BACK_WRITE_DATA: [OK, DERR]
+  WRITE_CLEAN_FULL: *cb
+  WRITE_EVICT_FULL: *cb
 
 # ---- write data ---------------------------------------------------------------
-# B2.9.3.1: every BE in the window is 1 for these (except in WriteDataCancel).
+# B2.9.3.1: every BE in the window is 1 for these, except in WriteDataCancel
+# and CopyBackWriteData_I, which have every BE 0.
 # B13.10 (DAT opcode WriteDataCancel): who may cancel, for which requests, and
 # never to Device memory; a cancel has every BE 0.
 write_data:
-  full_be: [WRITE_NO_SNP_FULL, WRITE_UNIQUE_FULL]
+  full_be: [WRITE_NO_SNP_FULL, WRITE_UNIQUE_FULL, WRITE_BACK_FULL, WRITE_CLEAN_FULL, WRITE_EVICT_FULL]
   cancel:
     from_requester: [WRITE_NO_SNP_PTL, WRITE_UNIQUE_PTL]
     from_home:      [WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]
@@ -112,4 +172,23 @@ to_subordinate: [READ_NO_SNP, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]
 
 # ---- Excl -------------------------------------------------------------------
 # B13.10.27: the requests of the subset that may be Exclusive.
-exclusive: [READ_NO_SNP, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL]
+exclusive: [READ_NO_SNP, WRITE_NO_SNP_FULL, WRITE_NO_SNP_PTL, READ_CLEAN, READ_SHARED, CLEAN_UNIQUE]
+
+# ---- snoops -------------------------------------------------------------------
+# The non-forwarding snoops of the first cut, and what may answer them: one
+# SnpResp, or SnpRespData / SnpRespDataPtl packets for the whole line
+# (B4.3, B4.5.2; forwarding responses answer forwarding snoops only).
+# `no_data`: snoops never answered with data (Table B9.15 has no SnpRespData
+# column for them; B4.8.1 Table B4.49). `resperr`: Table B9.15 (SnpRespDataPtl
+# is not in the table; it is data, as SnpRespData). `full_be`: B2.9.3.3,
+# every BE 1 (SnpRespDataPtl: any).
+snoops:
+  requests: [ONCE, CLEAN, SHARED, UNIQUE, CLEAN_SHARED, CLEAN_INVALID, MAKE_INVALID]
+  rsp: [SNP_RESP]
+  dat: [SNP_RESP_DATA, SNP_RESP_DATA_PTL]
+  no_data: [MAKE_INVALID]
+  resperr:
+    SNP_RESP:          [OK, NDERR]
+    SNP_RESP_DATA:     [OK, DERR]
+    SNP_RESP_DATA_PTL: [OK, DERR]
+  full_be: [SNP_RESP_DATA]
