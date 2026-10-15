@@ -18,6 +18,11 @@ typedef struct {
     logic [63:0]     be;              // writes: window bytes to update
     logic [7:0]      poison;          // writes: per 8-byte chunk of the line (B9.2.1)
     bit              cancel;          // writes: send WriteDataCancel instead of data
+    // RN-F (chi_rnf_adapter; design §5.2):
+    logic [2:0]      cb_resp;         // CopyBacks: the data's Resp (Resp I: every byte disabled)
+    bit              defer_ack;       // return before the CompAck; the caller sends it (comp_ack())
+    bit              defer_cb;        // CopyBacks: return at CompDBIDResp; the caller sends the
+                                      // data (cb_data()), with the Resp its line is in by then
 } chi_xact_req_t;
 
 typedef struct {
@@ -26,6 +31,12 @@ typedef struct {
     logic [2:0]      resp;            // final Resp of the completion
     chi_resperr_e    resp_err;        // worst RespErr seen (B9)
     int unsigned     n_retries;       // how many RetryAcks it took
+    // Where the requester's last message goes (CompAck, or a CopyBack's
+    // data): the node and the TxnID (a DBID). With defer_ack / defer_cb the
+    // transaction keeps its TxnID (txn_id) until comp_ack() / cb_data().
+    chi_nodeid_t     ack_tgt;
+    chi_txnid_t      ack_txn;
+    chi_txnid_t      txn_id;
 } chi_xact_rsp_t;
 
 // Empty values ('{default: '0} is not legal for the enum members).
@@ -34,13 +45,14 @@ function automatic chi_xact_req_t chi_xact_req_init();
     r.opcode = CHI_REQ_READ_NO_SNP;  r.addr = '0;  r.size = '0;  r.pas = '0;
     r.mem_attr = '0;  r.snp_attr = 0;  r.order = CHI_ORDER_NONE;
     r.exp_comp_ack = 0;  r.qos = '0;  r.data = '0;  r.be = '0;
-    r.poison = '0;  r.cancel = 0;
+    r.poison = '0;  r.cancel = 0;  r.cb_resp = '0;  r.defer_ack = 0;  r.defer_cb = 0;
     return r;
 endfunction
 
 function automatic chi_xact_rsp_t chi_xact_rsp_init();
     chi_xact_rsp_t r;
     r.data = '0;  r.poison = '0;  r.resp = '0;  r.resp_err = CHI_RESPERR_OK;  r.n_retries = 0;
+    r.ack_tgt = '0;  r.ack_txn = '0;  r.txn_id = '0;
     return r;
 endfunction
 
@@ -61,9 +73,57 @@ function automatic bit chi_is_write(chi_req_opcode_e op);
                       CHI_REQ_WRITE_UNIQUE_FULL, CHI_REQ_WRITE_UNIQUE_PTL};
 endfunction
 
+// The coherent requests only a caching requester (an RN-F) sends, or that
+// carry no data (K.07, design §5.2).
+function automatic bit chi_is_coh_read(chi_req_opcode_e op);
+    return op inside {CHI_REQ_READ_SHARED, CHI_REQ_READ_CLEAN, CHI_REQ_READ_UNIQUE};
+endfunction
+
+function automatic bit chi_is_dataless(chi_req_opcode_e op);
+    return op inside {CHI_REQ_CLEAN_UNIQUE, CHI_REQ_MAKE_UNIQUE, CHI_REQ_EVICT,
+                      CHI_REQ_CLEAN_SHARED, CHI_REQ_CLEAN_INVALID, CHI_REQ_MAKE_INVALID};
+endfunction
+
+function automatic bit chi_is_copyback(chi_req_opcode_e op);
+    return op inside {CHI_REQ_WRITE_BACK_FULL, CHI_REQ_WRITE_CLEAN_FULL, CHI_REQ_WRITE_EVICT_FULL};
+endfunction
+
 function automatic bit chi_is_full_write(chi_req_opcode_e op);
     return op inside {CHI_REQ_WRITE_NO_SNP_FULL, CHI_REQ_WRITE_UNIQUE_FULL};
 endfunction
+
+// ---- snoops (RN-F; design §5.2, K.07) ----------------------------------------
+// A snoop as an RN-F's user sees it: the line, what it asks, and who asks.
+typedef struct {
+    chi_snp_opcode_e opcode;
+    chi_addr_t       addr;            // the line (the snoop's Addr[51:3], line-aligned)
+    bit              ret_to_src;
+    bit              dngsd;           // DoNotGoToSD
+    chi_nodeid_t     src_id;          // the Home
+    chi_txnid_t      txn_id;
+} chi_snp_req_t;
+
+// The user's answer: the line's state when it answered (from) and after it
+// (fin), and the response. The adapter checks (from, response, fin) against
+// the B4.8 snoopee relation (chi_coh_snp_ok) before it sends anything.
+typedef struct {
+    chi_cstate_e     from;
+    chi_cstate_e     fin;
+    bit              data;            // SnpRespData (else SnpResp)
+    logic [2:0]      resp;
+    logic [511:0]    line;            // with data: the line
+} chi_snp_result_t;
+
+// What an RN-F's user provides to the RN-F adapter (chi_rnf_adapter.snp).
+// snoop() is called as each snoop arrives, in a process of its own, and may
+// block: the B4.11.1 hazards (a snoop to a line whose read data has partly
+// arrived waits until it has all arrived) are the user's, who knows the
+// line. read_data_first() says that a read of addr's line has its first
+// data packet in.
+interface class chi_snp_handler_if;
+    pure virtual task snoop(output chi_snp_result_t res, input chi_snp_req_t req);
+    pure virtual function void read_data_first(chi_addr_t addr, chi_txnid_t txn_id);
+endclass
 
 // ---- data packetization (B2.9.4) --------------------------------------------
 // The DataIDs a transaction of (addr, size) uses on a data_w-bit link, in

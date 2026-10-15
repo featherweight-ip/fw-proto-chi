@@ -23,6 +23,9 @@ Opcode classes
 .. autosvfunction:: fw_proto_chi_pkg::chi_is_read
 .. autosvfunction:: fw_proto_chi_pkg::chi_is_write
 .. autosvfunction:: fw_proto_chi_pkg::chi_is_full_write
+.. autosvfunction:: fw_proto_chi_pkg::chi_is_coh_read
+.. autosvfunction:: fw_proto_chi_pkg::chi_is_dataless
+.. autosvfunction:: fw_proto_chi_pkg::chi_is_copyback
 
 Data packetization
 ------------------
@@ -50,6 +53,17 @@ Requester
 =========
 
 .. autosvclass:: fw_proto_chi_pkg::chi_rn_adapter
+
+Coherent requester (RN-F)
+-------------------------
+
+The RN-F adapter adds the coherent opcodes and passes each snoop to a
+handler (design §5.2, K.07). ``chi_snp_default`` is a handler that answers
+from a simple line store; a cache is the other kind of handler.
+
+.. autosvclass:: fw_proto_chi_pkg::chi_rnf_adapter
+.. autosvclass:: fw_proto_chi_pkg::chi_snp_handler_if
+.. autosvclass:: fw_proto_chi_pkg::chi_snp_default
 
 Completers
 ==========

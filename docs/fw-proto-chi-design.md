@@ -601,6 +601,34 @@ typedef fw_mirror #(chi_xact_if, chi_snp_handler_if) chi_rnf_mirror_t;  // RN-F 
   `chi_dvm_handler_if` later. RN-D implements only that one, and RN-I implements
   neither.
 
+**As built (K.07, for fw-ic-chi P1.09).** `chi_rnf_adapter` extends
+`chi_rn_adapter`, and the snoop side is narrower than the plan above:
+
+- `chi_snp_handler_if` has `snoop(output res, input req)` (no `ctx`) and
+  `read_data_first(addr, txn_id)`. The adapter has a plain `fw_port` `snp`
+  for the handler, not a socket/mirror pair.
+- **The B4.11.1 hazards are the handler's, not the adapter's.** Each snoop
+  goes to the handler as it arrives, in a process of its own, and the handler
+  may block. The adapter calls `read_data_first()` when a read's first data
+  packet is in. A cache knows its lines, so it is in the better position to
+  hold a snoop. `chi_snp_default` holds a snoop to a line whose read is part
+  way in until `set_line()`.
+- `chi_snp_result_t` is `{from, fin, data, resp, line}`: SnpResp or
+  SnpRespData with the whole line. There are no Ptl, Fwded or DataPull
+  variants, and no RespErr or poison. The adapter checks
+  `(from, response, fin)` with `chi_coh_snp_ok` and does not send an answer
+  that fails; it counts it in `n_errors` instead.
+- Requests add ReadShared, ReadClean, ReadUnique, the dataless requests and
+  the CopyBacks (`chi_is_coh_read`, `chi_is_dataless`, `chi_is_copyback`).
+  Two request flags let a cache act on its own decisions:
+  - `defer_ack` makes `xact()` return before the CompAck, which the caller
+    sends with `comp_ack(rsp)`.
+  - `defer_cb` makes a CopyBack return at CompDBIDResp, and the caller sends
+    the data with `cb_data(rsp, req, resp)`.
+
+  `cb_resp` is the CopyBack data's Resp. The response gives `ack_tgt` and
+  `ack_txn` for the deferred message.
+
 **Completer policy (SN adapter, test home).**
 - The *results* come from `chi_xact_if`.
 - The *flow shape* comes from a randomizable `chi_completer_policy` object:
@@ -764,7 +792,7 @@ what implements them"* — becomes the structure:
 | `l0_link` (xtor only) | L0 via L1 | activation/deactivation races; credit starvation and recovery; LCrdReturn; Num_RP/shared credits (when on); reset mid-traffic |
 | `l2_rn_sn` | L2 | RN-I ⇄ test_home ⇄ SN: read-after-write over every BE shape; outstanding out-of-order completion; **retry storm** (PCrdGrant before and after RetryAck); separate vs combined responses; DMT through the home's ReturnNID; WriteDataCancel; errors (DERR/NDERR/poison) |
 | `l2_checker_teeth` | L2 | inject a duplicate TxnID, a missing CompAck, a wrong DBID, data to the wrong target, an illegal Resp; each must be caught |
-| `l2_rnf` (P3) | L2 | snoop vs outstanding read (wait for all data); CopyBack crossing a snoop; DCT forward; default handler legal on every snoop × state |
+| `l2_rnf` (K.07) | L2 | `chi_rnf_adapter` against a scripted Home: coherent reads, dataless requests, CopyBacks, deferred CompAck and CopyBack data, the default handler on every snoop × state, a snoop held while a read's data is part way in, a snoop before any read data, a CopyBack crossing a snoop, RetryAck on coherent requests. DCT is not in the first-cut subset |
 
 ### 7.3 Formal back-to-back (`tests/formal/`)
 
@@ -1105,7 +1133,8 @@ non-coherent RN-I/HN-I/SN-I subset (scope in §13.3).
 | Flow automaton (F4) | `src/flow/chi_flow_fsm_pkg.sv` | Everything the checker checks about one transaction (R3–R13), as pure, synthesizable, 2-state functions over a packed state: `chi_ff_start`, `chi_ff_step`. `chi_flow_check` keeps only what relates transactions (routing by TxnID/DBID/CompAck/ReturnNID, R1, P-credits, R9) and reporting |
 | The Home's decisions (F4) | `src/flow/chi_home_plan_pkg.sv` | What `chi_test_home` does with a request, and every field value it decides, as pure functions (`chi_hp_plan` and one per value); the Home's tasks only carry the plan out |
 | Transaction-level proofs | `tests/formal_tl/`, `tests/oracle/chi_spec_oracle_pkg.sv` | SVUnit tests proven by fw-hdl's formal SVUnit flow over every request and every sequence of 8 messages: the tables against the independent oracle, 12 properties of what the automaton accepts and 34 covers that keep them non-vacuous; and the Home's plan composed with the automaton on both its links (4 properties, 11 covers): a correct SN makes the Home give a correct requester a correct flow. `run.py` runs them (under 3 minutes) and prints witnesses and counterexamples as message sequences. [Findings](tl-formal-findings.md) |
-| Tests | `tests/` | `l1_basic` (8 tests), `l0_link` (6, including reset in mid-traffic) and `l2_rn_sn` (15) in views `tlm` and `xtor`; `l2_checker_teeth` (30, including matrix tests judged against a second, independent transcription of the spec's Order, RespErr, cancel/BE and DMT/DWT/separate-response rules); formal harness, teeth, sizing. The test links carry Data_Poison (`chi_test_pkg::CHI_TEST_PARAM`) |
+| RN-F (K.07) | `src/class/chi_rnf_adapter.svh`, `chi_snp_default.svh`, `chi_xact.svh` | `chi_rnf_adapter` (coherent requests, deferred CompAck/CopyBack data, snoops checked with `chi_coh_snp_ok`), `chi_snp_handler_if`, `chi_snp_default`. Built for fw-ic-chi's RN-F cache (P1.09). As built: §5.2 |
+| Tests | `tests/` | `l1_basic` (8 tests), `l0_link` (6, including reset in mid-traffic), `l2_rn_sn` (15) and `l2_rnf` (10) in views `tlm` and `xtor`; `l2_checker_teeth` (30, including matrix tests judged against a second, independent transcription of the spec's Order, RespErr, cancel/BE and DMT/DWT/separate-response rules); formal harness, teeth, sizing. The test links carry Data_Poison (`chi_test_pkg::CHI_TEST_PARAM`) |
 | CI | `ci/run.sh`, `ci/ivpm-cache-key.sh`, `.github/workflows/ci.yml`, `.forgejo/workflows/ci.yml` | The template's pair of workflows. `ci/run.sh` runs `tables-check`, `lint-rtl`, `smoke`, `fv`, `fv-prove`, `fv-cover`, `fv-teeth` and `fv-tl` |
 | Template | `flow.yaml`, `src/flow.yaml`, `tests/**/flow.yaml` | dfm on `project.dv`: `tests`, `smoke`, `tables-check`, `lint-rtl`, `fv`, `fv-prove`, `fv-cover`, `fv-teeth`, `fv-sizing`, `fv-tl` |
 
@@ -1113,7 +1142,7 @@ non-coherent RN-I/HN-I/SN-I subset (scope in §13.3).
 
 | Check | Result |
 |---|---|
-| `dfm run tests` | 7 of 7 cases: `l1_basic` (8/8), `l0_link` (6/6) and `l2_rn_sn` (15/15) in `tlm` and `xtor`, plus `l2_checker_teeth` (30/30, `tlm` only because it runs no links). The socket test now lives in fw-hdl (`socket.socket`) |
+| `dfm run tests` | 9 of 9 cases: `l1_basic` (8/8), `l0_link` (6/6), `l2_rn_sn` (15/15) and `l2_rnf` (10/10) in `tlm` and `xtor`, plus `l2_checker_teeth` (30/30, `tlm` only because it runs no links). The socket test now lives in fw-hdl (`socket.socket`) |
 | L2 flow shapes | `l2_rn_sn.flow_shapes_all_seen`: the checker classifies every completed transaction, and every shape in the table's goal is hit in both views (home CompData, home RespSepData + DataSepResp, DMT CompData, DBIDResp + Comp, CompDBIDResp, DWT). RetryAck with a matching PCrdGrant, ReadReceipt and CompAck are checked through the monitor path. `RD_DMT_SEP` (ReadNoSnpSep to the SN) is in the table but not produced yet |
 | L2 P2 remainder | `dwt_writes` (every write DWT), `write_comp_ack` (CompAck after the data; DWT never chosen), `write_data_cancel` (24 cancelled writes change nothing, in every shape), `errors_from_the_sn` (DERR and NDERR on reads and writes), `errors_from_the_home` (the Home's own NDERR, no DMT, no SN access), `poison_round_trip` |
 | Flow checker | Runs during every L2 test in both views with no violations. The teeth suite plants one fault per rule (R1–R13, several for R5, R8, R9, R11, R12, R13), and each is reported under the right rule |
@@ -1259,6 +1288,10 @@ non-coherent RN-I/HN-I/SN-I subset (scope in §13.3).
   the needs are recognizable as tests, even with `std.Test: {name: ...}`
   tags on the matrix cells. To be looked at with dfm; full runs are
   unaffected.
+- **RN-F snoops (K.07).** The B4.11.1 hazards belong to the snoop handler,
+  not the adapter (§5.2 as built), and the handler is a plain port, not a
+  socket/mirror. The coherent cache is tested in fw-ic-chi (`c_rnf_*`, P1.09),
+  not here: `l2_rnf` uses `chi_snp_default`.
 - **Not yet built from P1:**
   - Resource Planes and shared credits (cores have one RP);
   - SYSCO;
@@ -1285,7 +1318,9 @@ non-coherent RN-I/HN-I/SN-I subset (scope in §13.3).
 4. F3 follow-ups: the shapes and messages not yet produced (ReadNoSnpSep,
    NCBWrDataCompAck, DBIDRespOrd/OWO, Exclusives), which would also retire
    the expected survivors in `tables/table_teeth.py`.
-5. P3: RN-F, snoops, the B4.11.1 hazards.
+5. P3: the RN-F first cut is in (K.07). Still to come: DCT/forwarding
+   snoops, partial and Fwded snoop responses, RespErr and poison on snoops,
+   DVM.
 
 ## 14. Sources
 

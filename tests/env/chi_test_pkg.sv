@@ -155,6 +155,54 @@ package chi_test_pkg;
         endfunction
     endclass
 
+    // L2 RN-F (K.07, l2_rnf): the RN-F adapter with the default snoop
+    // handler, against a Home the test scripts at L1 (the ICN end of the RN
+    // link). Tests call rn.xact.xact(), keep the handler's line store, and
+    // play the Home through icn_rn. The SN link is idle.
+    //   rn.chi (socket) <-- RN link --> icn_rn.chi (mirror);  rn.snp -> snp
+    //   sn.chi (socket) <-- SN link --> icn_sn.chi (mirror)
+    class chi_l2_rnf_env extends chi_env_base;
+        chi_rnf_adapter  rn;
+        chi_snp_default  snp;
+        chi_l1_icn_rn_ep icn_rn;
+        chi_l1_sn_ep     sn;
+        chi_l1_icn_sn_ep icn_sn;
+        chi_flow_check   chk;      // every flit on both links, checked
+
+        function new(string name, fw_component parent); super.new(name, parent); endfunction
+
+        function void build();
+            super.build();
+            rn     = new("rn", this, rn_cfg);
+            snp    = new("snp", this);
+            icn_rn = new("icn_rn", this);
+            sn     = new("sn", this);
+            icn_sn = new("icn_sn", this);
+            chk    = new("chk", this, rn_cfg);
+        endfunction
+
+        function void connect();
+            super.connect();
+            rn.snp.connect(snp.xp);
+            fan.subscribe(chk);
+        endfunction
+
+        function int unsigned n_errors();
+            return rn.n_errors + chk.n_errors + chk.n_unchecked;
+        endfunction
+
+        virtual function void clear();
+            super.clear();
+            chk.reset();
+            icn_rn.clear();
+            snp.clear();
+        endfunction
+
+        virtual function bit idle();
+            return n_errors() == 0;
+        endfunction
+    endclass
+
     // ------------------------------------------------------------------
     // Reset on request. The harness pulses its reset; fw_root tears the class
     // tree down and builds a fresh one. Returns once the new env is ready.

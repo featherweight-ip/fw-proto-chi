@@ -103,8 +103,8 @@ package:
 
   # Every suite in every view: `dfm run tests --tests l1_basic --views tlm`.
   - override: tests
-    needs: [suites.l1-basic, suites.l0-link, suites.l2-rn-sn, suites.l2-checker-teeth]
+    needs: [suites.l1-basic, suites.l0-link, suites.l2-rn-sn, suites.l2-rnf, suites.l2-checker-teeth]
 
   # What CI runs on every commit.
   - override: smoke
-    needs: [suites.l1-basic, suites.l0-link, suites.l2-rn-sn, suites.l2-checker-teeth]
+    needs: [suites.l1-basic, suites.l0-link, suites.l2-rn-sn, suites.l2-rnf, suites.l2-checker-teeth]

@@ -10,6 +10,7 @@ package fw_proto_chi_pkg;
     import fw_std_pkg::*;
     import chi_types_pkg::*;
     import chi_flow_tables_pkg::*;
+    import chi_coh_rules_pkg::*;
     import chi_flow_fsm_pkg::*;
     import chi_home_plan_pkg::*;
 
@@ -23,6 +24,8 @@ package fw_proto_chi_pkg;
     // L2
     `include "chi_xact.svh"
     `include "chi_rn_adapter.svh"
+    `include "chi_rnf_adapter.svh"
+    `include "chi_snp_default.svh"
     `include "chi_sn_adapter.svh"
     `include "chi_test_home.svh"
     `include "chi_flow_check.svh"

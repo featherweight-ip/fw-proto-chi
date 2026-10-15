@@ -18,6 +18,16 @@
 //     request is re-sent with AllowRetry=0 and that PCrdType.
 // Inbound flits are queued per transaction by TxnID and never block the
 // link. Anything that matches no transaction is counted in n_errors.
+//
+// The coherent flows of an RN-F (chi_rnf_adapter, K.07) run here too, for
+// the opcodes op_ok() admits: ReadShared/ReadClean/ReadUnique as reads; the
+// dataless requests (CleanUnique, MakeUnique, Evict, CleanShared,
+// CleanInvalid, MakeInvalid) to their Comp, then CompAck if asked; the
+// CopyBacks (WriteBackFull, WriteCleanFull, WriteEvictFull) to their
+// CompDBIDResp, then CopyBackWriteData with req.cb_resp (B2.3.2.3; Resp I
+// sends every byte disabled). req.defer_ack / req.defer_cb return at that
+// point instead, keeping the TxnID: the caller sends the CompAck
+// (comp_ack()) or the data (cb_data()) when it decides to.
 class chi_rn_adapter extends fw_component;
     `FW_CHI_RN_SOCKET_IMP(chi_rn_adapter, chi);   // the RN link
     `FW_CHI_XACT_IMP(chi_rn_adapter, xact);       // what callers use
@@ -77,7 +87,7 @@ class chi_rn_adapter extends fw_component;
         else error($sformatf("%s for unknown TxnID 0x%0h", f.opcode.name(), f.txn_id));
     endtask
 
-    task chi_snp(input chi_snp_flit_t f);
+    virtual task chi_snp(input chi_snp_flit_t f);
         error($sformatf("snoop %s to an RN-I", f.opcode.name()));
     endtask
 
@@ -120,6 +130,54 @@ class chi_rn_adapter extends fw_component;
         m_pwait_t.delete(id);
         m_pwait_type.delete(id);
         m_pgranted.delete(id);
+    endtask
+
+    // ---- what this adapter sends -----------------------------------------------
+    // The opcodes an RN-I sends; chi_rnf_adapter adds the RN-F's.
+    protected virtual function bit op_ok(chi_req_opcode_e op);
+        return chi_is_read(op) || chi_is_write(op);
+    endfunction
+
+    // A read's first data packet has arrived (chi_rnf_adapter tells its user).
+    protected virtual function void first_data(chi_xact_req_t r, chi_txnid_t id);
+    endfunction
+
+    // ---- the caller's last messages (defer_ack, defer_cb) ---------------------------
+    // The CompAck of a transaction xact() returned with defer_ack; frees its TxnID.
+    task comp_ack(chi_xact_rsp_t rsp);
+        chi_rsp_flit_t a = '0;
+        a.tgt_id = rsp.ack_tgt;
+        a.src_id = node_id;
+        a.txn_id = rsp.ack_txn;
+        a.opcode = CHI_RSP_COMP_ACK;
+        chi.t.rsp(a);
+        m_ids.free(rsp.txn_id);
+    endtask
+
+    // The CopyBackWriteData of a CopyBack xact() returned with defer_cb, with
+    // Resp `resp` (Resp I: every byte disabled); frees its TxnID.
+    task cb_data(chi_xact_rsp_t rsp, chi_xact_req_t r, logic [2:0] resp);
+        send_cbdata(r, rsp.ack_tgt, rsp.ack_txn, resp);
+        m_ids.free(rsp.txn_id);
+    endtask
+
+    local task send_cbdata(chi_xact_req_t r, chi_nodeid_t tgt, chi_txnid_t dbid, logic [2:0] resp);
+        logic [1:0] ids[$];
+        chi_data_ids(ids, r.addr, r.size, cfg.data_w);
+        foreach (ids[i]) begin
+            chi_dat_flit_t d;
+            d = '0;
+            d.tgt_id  = tgt;
+            d.src_id  = node_id;
+            d.txn_id  = dbid;
+            d.opcode  = CHI_DAT_COPY_BACK_WRITE_DATA;
+            d.resp    = resp;
+            d.ccid    = r.addr[5:4];
+            d.data_id = ids[i];
+            chi_beat_from_line(d, r.data, (resp == CHI_RESP_I) ? 64'h0 : chi_window_be(r.addr, r.size), cfg.data_w);
+            chi_poison_to_beat(d, r.poison, cfg.data_w);
+            chi.t.dat(d);
+        end
     endtask
 
     // ---- one transaction ----------------------------------------------------
@@ -186,14 +244,17 @@ class chi_rn_adapter extends fw_component;
         logic [1:0]    ids[$];
         logic [63:0]   got_be;
         int unsigned   seen = 0, n_beats;
-        bit            is_rd = chi_is_read(r.opcode);
+        bit            is_rd = chi_is_read(r.opcode) || chi_is_coh_read(r.opcode);
+        bit            is_dl = chi_is_dataless(r.opcode);
+        bit            is_cb = chi_is_copyback(r.opcode);
         bit            got_receipt, got_rsp, got_comp, got_dbid, compdata, done, retry;
         logic [3:0]    retry_type;
         chi_nodeid_t   home_nid;
         chi_txnid_t    ack_dbid;
+        bit            keep_id = 0;
 
         rsp = chi_xact_rsp_init();
-        if (!is_rd && !chi_is_write(r.opcode)) begin
+        if (!op_ok(r.opcode)) begin
             error($sformatf("unsupported opcode %s", r.opcode.name()));
             return;
         end
@@ -237,20 +298,38 @@ class chi_rn_adapter extends fw_component;
                             rsp.resp_err = chi_resperr_worst(rsp.resp_err, s.resp_err);
                         end
                         CHI_RSP_DBID_RESP, CHI_RSP_DBID_RESP_ORD: begin
+                            if (is_cb || is_dl) begin
+                                error($sformatf("unexpected %s for %s", s.opcode.name(), r.opcode.name()));
+                                continue;
+                            end
                             got_dbid = 1;
                             rsp.resp_err = chi_resperr_worst(rsp.resp_err, s.resp_err);
                             send_wdata(r, s);
                         end
                         CHI_RSP_COMP_DBID_RESP: begin
+                            if (is_dl) begin
+                                error($sformatf("unexpected %s for %s", s.opcode.name(), r.opcode.name()));
+                                continue;
+                            end
                             got_dbid = 1;
                             got_comp = 1;
                             rsp.resp_err = chi_resperr_worst(rsp.resp_err, s.resp_err);
-                            send_wdata(r, s);
+                            rsp.ack_tgt  = s.src_id;
+                            rsp.ack_txn  = s.db.dbid;
+                            if (!is_cb)               send_wdata(r, s);
+                            else if (!r.defer_cb)     send_cbdata(r, s.src_id, s.db.dbid, r.cb_resp);
+                            else                      keep_id = 1;
                         end
                         CHI_RSP_COMP: begin
+                            if (is_cb) begin       // CAH = 1 declines (Table B2.13): not in the first cut
+                                error($sformatf("unexpected %s for %s", s.opcode.name(), r.opcode.name()));
+                                continue;
+                            end
                             got_comp     = 1;
                             rsp.resp     = s.resp;
                             rsp.resp_err = chi_resperr_worst(rsp.resp_err, s.resp_err);
+                            home_nid     = s.src_id;
+                            ack_dbid     = s.db.dbid;
                         end
                         default: error($sformatf("unexpected %s for %s", s.opcode.name(), r.opcode.name()));
                     endcase
@@ -262,6 +341,7 @@ class chi_rn_adapter extends fw_component;
                         error($sformatf("unexpected %s for %s", d.opcode.name(), r.opcode.name()));
                         continue;
                     end
+                    if (n_beats == 0) first_data(r, id);
                     if (d.opcode == CHI_DAT_COMP_DATA) begin
                         compdata = 1;
                         home_nid = d.hnid.home_nid;
@@ -276,6 +356,8 @@ class chi_rn_adapter extends fw_component;
                 if (is_rd)
                     done = (n_beats == ids.size()) && (compdata || got_rsp) &&
                            (r.order == CHI_ORDER_NONE || got_receipt);
+                else if (is_dl)
+                    done = got_comp;
                 else
                     done = got_dbid && got_comp;
             end
@@ -287,15 +369,21 @@ class chi_rn_adapter extends fw_component;
             f.pcrd_type   = retry_type;
         end
 
-        if (is_rd && r.exp_comp_ack) begin
-            chi_rsp_flit_t a = '0;
-            a.tgt_id = home_nid;
-            a.src_id = node_id;
-            a.txn_id = ack_dbid;
-            a.opcode = CHI_RSP_COMP_ACK;
-            chi.t.rsp(a);
+        if ((is_rd || is_dl) && r.exp_comp_ack) begin
+            rsp.ack_tgt = home_nid;
+            rsp.ack_txn = ack_dbid;
+            if (r.defer_ack) keep_id = 1;
+            else begin
+                chi_rsp_flit_t a = '0;
+                a.tgt_id = home_nid;
+                a.src_id = node_id;
+                a.txn_id = ack_dbid;
+                a.opcode = CHI_RSP_COMP_ACK;
+                chi.t.rsp(a);
+            end
         end
+        rsp.txn_id = id;
         m_txn.delete(id);
-        m_ids.free(id);
+        if (!keep_id) m_ids.free(id);
     endtask
 endclass
